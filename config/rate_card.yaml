@@ -1,0 +1,5 @@
+# Illustrative assumptions only. These are not any real carrier's terms.
+volumetric_divisor: 5000
+slab_kg: 0.5
+rate_per_slab: 40
+currency: INR

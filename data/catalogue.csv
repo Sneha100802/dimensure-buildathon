@@ -1,0 +1,26 @@
+sku,name,length_cm,width_cm,height_cm,weight_kg
+APP-01,Cotton T-shirt,28,22,2,0.18
+APP-02,Denim jeans,32,25,5,0.62
+APP-03,Running shorts,24,19,3,0.19
+APP-04,Fleece sweatshirt,35,28,7,0.54
+APP-05,"Cotton socks, 3 pairs",20,14,4,0.16
+ELE-01,USB-C cable,12,10,3,0.07
+ELE-02,Laptop stand,31,24,5,0.68
+ELE-03,Wireless mouse,15,10,6,0.14
+ELE-04,Power strip,33,10,5,0.43
+ELE-05,Tablet sleeve,30,23,4,0.21
+KIT-01,Silicone spatula,29,6,2,0.08
+KIT-02,Steel lunch box,23,17,8,0.46
+KIT-03,Bamboo chopping board,37,27,4,0.94
+KIT-04,Mixing bowl set,29,28,15,0.85
+KIT-05,French press,23,17,13,0.58
+COS-01,Lip balm duo,9,4,3,0.04
+COS-02,Face wash,17,7,6,0.19
+COS-03,Body lotion,21,9,7,0.33
+COS-04,Skincare gift set,27,20,8,0.51
+COS-05,Makeup brush set,23,13,5,0.2
+BOK-01,Paperback novel,21,14,3,0.31
+BOK-02,Hardcover cookbook,29,23,4,0.97
+BOK-03,Children's picture book,27,23,2,0.39
+BOK-04,Boxed trilogy,24,17,12,1.22
+BOK-05,Pocket guide,16,11,2,0.17
