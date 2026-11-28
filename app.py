@@ -1,14 +1,12 @@
 """Streamlit workspace for auditing courier bills and preparing disputes."""
 
+from functools import partial
 from hashlib import sha256
 from html import escape
-from io import BytesIO
+import logging
 from math import isfinite
 from pathlib import Path
-from xml.etree.ElementTree import ParseError
-from zipfile import BadZipFile
 
-from openpyxl.utils.exceptions import InvalidFileException
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -32,10 +30,13 @@ from dimensure.dispute import (
 )
 from dimensure.engine import CARRIER_DIMENSIONS, DECLARED_DIMENSIONS
 from dimensure.formatting import describe_divisor, format_dimensions, format_rupees, format_weight
+from dimensure.inputs import MAX_ROWS, MAX_UPLOAD_MB, UploadError, read_upload
 from dimensure.schema import STANDARD_BILLING_SCHEMA, STANDARD_CATALOGUE_SCHEMA, validate_dataframe
 
 
 ROOT = Path(__file__).resolve().parent
+logger = logging.getLogger("dimensure.app")
+PAGE_SIZE = 250
 NAVY = "#0F1B33"
 TEAL = "#14B8A6"
 ORANGE = "#F59E0B"
@@ -201,37 +202,38 @@ footer, [data-testid="stFooter"], #MainMenu,
 """
 
 
-@st.cache_data(show_spinner=False, max_entries=16)
+@st.cache_data(show_spinner=False, scope="session", max_entries=4)
 def read_input(content: bytes, suffix: str) -> pd.DataFrame:
-    """Read identifiers as text from a CSV or the first sheet of an XLSX file."""
-    if suffix == ".xlsx":
-        frame = pd.read_excel(BytesIO(content), dtype=str, keep_default_na=False, engine="openpyxl")
-    else:
-        frame = pd.read_csv(BytesIO(content), dtype=str, keep_default_na=False, encoding="utf-8-sig")
-    frame.columns = [str(column).strip() for column in frame.columns]
-    return frame
+    """Reuse the validated upload within the current browser session."""
+    return read_upload(content, suffix)
 
 
-@st.cache_data(show_spinner=False, max_entries=32)
+@st.cache_data(show_spinner=False, scope="session", max_entries=4)
 def clean_input(
-    frame: pd.DataFrame, mapping: dict[str, str], kind: str
+    frame: pd.DataFrame, mapping: dict[str, str], kind: str, *, fingerprint: str = ""
 ) -> tuple[list[str], pd.DataFrame]:
     """Normalize known unit and currency markers before standard schema validation."""
-    data = frame[list(mapping.values())].rename(columns={value: field for field, value in mapping.items()})
-    data.index = pd.RangeIndex(2, len(data) + 2)
+    schema = SCHEMAS[kind]
+    missing = [field for field, spec in schema.items() if spec.required and mapping.get(field) not in frame]
+    if missing:
+        return [f"Missing required column: {field}." for field in missing], pd.DataFrame(index=frame.index)
+    selected = {field: column for field, column in mapping.items() if field in schema and column in frame}
+    if len(set(selected.values())) != len(selected):
+        return ["Map each required field to a different source column."], pd.DataFrame(index=frame.index)
+    data = frame[list(selected.values())].rename(columns={value: field for field, value in selected.items()})
     rules = {
         "_cm": r"(?i)\s*cm$",
         "_kg": r"(?i)\s*kg$",
         "charged_amount": r"(?i)^(?:rs\.?|inr|₹)\s*",
     }
     grouped_number = r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3})(?:\.\d+)?"
-    for field, spec in SCHEMAS[kind].items():
-        if spec.dtype == "number":
+    for field, spec in schema.items():
+        if spec.dtype == "number" and field in data:
             values = data[field].astype("string").str.strip()
             pattern = rules["charged_amount"] if field == "charged_amount" else rules[field[-3:]]
             values = values.str.replace(pattern, "", regex=True).str.strip()
             data[field] = values.mask(values.str.fullmatch(grouped_number).fillna(False), values.str.replace(",", ""))
-    problems, cleaned = validate_dataframe(data, SCHEMAS[kind])
+    problems, cleaned = validate_dataframe(data, schema)
     if kind == "catalogue" and "sku" in cleaned:
         duplicate = cleaned["sku"].notna() & cleaned["sku"].duplicated(keep=False)
         if duplicate.any():
@@ -240,9 +242,9 @@ def clean_input(
     return problems, cleaned
 
 
-@st.cache_data(show_spinner=False, max_entries=16)
+@st.cache_data(show_spinner=False, scope="session", max_entries=2)
 def audit_shipments(
-    catalogue: pd.DataFrame, billing: pd.DataFrame, rates: RateCard
+    catalogue: pd.DataFrame, billing: pd.DataFrame, rates: RateCard, *, fingerprint: str = ""
 ) -> tuple[pd.DataFrame, AuditSummary, FindingsSummary]:
     """Join in billing order and calculate the audit using the selected rates."""
     joined = billing.merge(catalogue, how="left", on="sku", validate="many_to_one", sort=False)
@@ -321,6 +323,7 @@ def receive_files() -> dict[str, tuple[str, bytes]]:
         st.button("Load sample data", type="primary", on_click=activate_sample, key="load_sample")
     section("Upload your files", "Upload both files, or use the included sample audit.",
             step="STEP 01", anchor="upload")
+    st.caption(f"UTF-8 comma-separated CSV or XLSX · Up to {MAX_UPLOAD_MB} MB and {MAX_ROWS:,} rows per file")
     active_sample = st.session_state.get("sample_active", False)
     uploads = {}
     panels = (
@@ -410,6 +413,8 @@ def confirm_mapping(frames: dict[str, pd.DataFrame], tokens: dict[str, str], bat
     proposals = mapping_proposals(frames, tokens)
     if any(item["source"] == "offline" for item in proposals.values()):
         st.caption("Offline matching is available. Review the suggested columns before continuing.")
+    if any(item["source"] == "gemini" for item in proposals.values()):
+        st.caption("Gemini mapping used the column names and up to three sample rows per file.")
     with st.form(f"mapping_form_{batch}", border=True):
         tables = {}
         for column, kind in zip(st.columns(2), frames, strict=True):
@@ -653,15 +658,19 @@ def shipment_findings(
         if rows.empty:
             st.info("No shipments match these filters. Try another search or choose All shipments.")
             return
-        table = rows[["awb", "sku", "date", "category", "bucket", "loss_rs"]].rename(columns={
+        key = sha256(repr((audit_id, query, bucket, cause)).encode()).hexdigest()[:16]
+        pages = (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE
+        page = st.selectbox("Page", range(1, pages + 1), key=f"shipment_page_{key}") if pages > 1 else 1
+        start = (page - 1) * PAGE_SIZE
+        visible = rows.iloc[start : start + PAGE_SIZE]
+        table = visible[["awb", "sku", "date", "category", "bucket", "loss_rs"]].rename(columns={
             "awb": "AWB", "sku": "SKU", "date": "Date", "category": "Cause", "bucket": "Bucket", "loss_rs": "Loss",
         })
         table["Cause"] = table["Cause"].map(CAUSES)
         table["Bucket"] = [[BUCKETS[code]] for code in table["Bucket"]]
-        key = sha256(repr((audit_id, query, bucket, cause)).encode()).hexdigest()[:16]
         selection = st.dataframe(
             table.style.format({"Loss": format_rupees}), hide_index=True, height=320, row_height=34,
-            key=f"shipment_table_{key}", on_select="rerun", selection_mode="single-row",
+            key=f"shipment_table_{key}_{page}", on_select="rerun", selection_mode="single-row",
             column_config={
                 "Date": st.column_config.DateColumn("Date", format="DD MMM YYYY"),
                 "Bucket": st.column_config.MultiselectColumn(
@@ -670,9 +679,12 @@ def shipment_findings(
             },
         )
         selected = selection.selection.rows
-        st.caption(f"Showing {len(rows):,} of {len(results):,} shipments")
+        if pages > 1:
+            st.caption(f"Showing matches {start + 1:,}–{start + len(visible):,} of {len(rows):,}")
+        else:
+            st.caption(f"Showing {len(rows):,} of {len(results):,} shipments")
     if selected:
-        row = rows.iloc[selected[0]]
+        row = visible.iloc[selected[0]]
         catalogue_finding = next(
             (sku["carrier_dimensions_cm"] for sku in grouped.get("CATALOGUE_WRONG", {}).get("skus", [])
              if sku["sku"] == row["sku"]),
@@ -737,7 +749,10 @@ def show_explanations(aggregate: FindingsSummary, audit_id: str) -> list[dict]:
         for column, item in zip(st.columns(2), items):
             cause = item["cause"]
             with column, st.container(key=f"advice_{cause}"):
-                panel_heading(CAUSES[cause], item["explanation"])
+                lines = item["explanation"].splitlines()
+                panel_heading(CAUSES[cause], "\n".join(lines[:8]))
+                if len(lines) > 8:
+                    st.caption("See the packaging and catalogue advice table for the remaining SKUs.")
                 st.html(
                     f'<p class="advice-text"><strong>Likely reason</strong> {escape(item["likely_reason"])}</p>'
                     f'<p class="advice-text"><strong>Recommended fix</strong> {escape(item["recommended_fix"])}</p>'
@@ -745,25 +760,29 @@ def show_explanations(aggregate: FindingsSummary, audit_id: str) -> list[dict]:
     return result["findings"]
 
 
-def dispute_section(results: pd.DataFrame, findings: list[dict], audit_id: str) -> None:
+def dispute_section(results: pd.DataFrame, findings: list[dict], audit_id: str, rates: RateCard) -> None:
     """Draft a dispute, preview its text, and offer the audit downloads."""
     section("Dispute & exports", "Prepare a carrier claim and download the audit findings.")
-    claim = summarise_recoverable_rows(results)
+    eligible = results["bucket"].eq("RECOVERABLE") & results["loss_rs"].gt(0)
     with st.container(key="claim"):
-        if not claim["rows"]:
+        if not eligible.any():
             st.info("There are no recoverable charges to dispute in this audit.")
         else:
-            panel_heading("Carrier dispute", f"Refund requested · {format_rupees(claim['total_refund_rs'])}")
+            refund = results.loc[eligible, "loss_rs"].sum()
+            panel_heading("Carrier dispute", f"Estimated refund under illustrative assumptions · {format_rupees(refund)}")
             if st.button("Generate dispute letter", type="primary", key="generate_dispute"):
                 with st.spinner("Drafting the dispute letter…"):
-                    st.session_state.audit_letter = (audit_id, dispute_letter(claim))
+                    st.session_state.audit_letter = (audit_id, dispute_letter(summarise_recoverable_rows(results)))
             draft_id, letter = st.session_state.get("audit_letter", (None, None))
             if draft_id == audit_id:
                 st.html(f'<div class="panel-head">Dispute letter preview {source_badge(letter["source"])}</div>')
                 if letter["source"] == "offline":
                     st.caption("Drafted with the standard dispute template and this audit’s verified amounts.")
-                st.html(f'<pre class="letter-preview" tabindex="0" aria-label="Letter preview">'
-                        f'{escape(letter["letter"])}</pre>')
+                draft = letter["letter"]
+                preview = draft if len(draft) <= 20_000 else draft[:20_000].rsplit("\n", 1)[0]
+                st.html(f'<pre class="letter-preview" tabindex="0" aria-label="Letter preview">{escape(preview)}</pre>')
+                if preview != draft:
+                    st.caption("The preview shows the start of the draft. The PDF includes all disputed shipments.")
                 with st.expander("Seller details for the PDF"):
                     left, right = st.columns(2)
                     name = left.text_input("Seller or business name", key="seller_name", max_chars=100)
@@ -776,28 +795,31 @@ def dispute_section(results: pd.DataFrame, findings: list[dict], audit_id: str) 
                 seller = SellerDetails(name, address, email, phone)
                 pdf_key = (audit_id, seller, explanation, letter["letter"])
                 cached_key, pdf = st.session_state.get("claim_pdf", (None, None))
-                try:
-                    if cached_key != pdf_key:
-                        pdf = generate_dispute_pdf(
-                            results, seller_details=seller, explanation=explanation, draft=letter["letter"],
-                        )
-                        st.session_state.claim_pdf = (pdf_key, pdf)
-                except ValueError:
-                    st.warning("The PDF could not use one of the seller details. Leave it blank and fill it in the downloaded PDF.")
-                    pdf = generate_dispute_pdf(results, explanation=explanation, draft=letter["letter"])
+                pdf_builder = partial(
+                    generate_dispute_pdf, results, seller_details=seller, explanation=explanation,
+                    draft=draft, rate_card=rates,
+                )
+                if eligible.sum() > 1000:
+                    st.caption("This PDF is generated when you download it.")
+                    pdf = pdf_builder
+                else:
+                    try:
+                        if cached_key != pdf_key:
+                            pdf = pdf_builder()
+                            st.session_state.claim_pdf = (pdf_key, pdf)
+                    except ValueError as error:
+                        logger.warning("Seller details could not be rendered in the claim PDF (%s)", type(error).__name__)
+                        st.warning("The PDF could not use one of the seller details. Fill it in after downloading.")
+                        pdf = generate_dispute_pdf(results, explanation=explanation, draft=draft, rate_card=rates)
                 st.download_button("Download dispute PDF", pdf, "dimensure-dispute.pdf", "application/pdf",
                                    on_click="ignore", key="download_pdf")
         if results["bucket"].ne("NONE").any():
-            export_id, exports = st.session_state.get("audit_exports", (None, None))
-            if export_id != audit_id:
-                with st.spinner("Preparing the audit exports…"):
-                    exports = export_findings_csv(results), export_findings_excel(results)
-                st.session_state.audit_exports = (audit_id, exports)
-            csv, workbook = exports
             with st.container(horizontal=True, gap="small"):
-                st.download_button("Export findings CSV", csv, "dimensure-findings.csv", "text/csv",
+                st.download_button("Export findings CSV", partial(export_findings_csv, results, rate_card=rates),
+                                   "dimensure-findings.csv", "text/csv",
                                    on_click="ignore", key="download_csv")
-                st.download_button("Export findings Excel", workbook, "dimensure-findings.xlsx",
+                st.download_button("Export findings Excel", partial(export_findings_excel, results, rate_card=rates),
+                                   "dimensure-findings.xlsx",
                                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                    on_click="ignore", key="download_xlsx")
         else:
@@ -808,10 +830,16 @@ def main() -> None:
     """Run the upload, mapping, audit and dispute workflow."""
     st.set_page_config(page_title="DimenSure", page_icon="◇", layout="wide", initial_sidebar_state="auto")
     st.html(STYLES)
-    rates = sidebar_rates(load_rate_card(ROOT / "config" / "rate_card.yaml"))
+    try:
+        rates = sidebar_rates(load_rate_card(ROOT / "config" / "rate_card.yaml"))
+    except (OSError, ValueError) as error:
+        logger.error("Illustrative rate configuration could not be loaded (%s)", type(error).__name__)
+        st.error("The rate assumptions could not be loaded. Check config/rate_card.yaml and restart the app.")
+        return
     try:
         uploads = receive_files()
     except OSError:
+        logger.error("Bundled sample files could not be read")
         st.error("The sample files could not be read. Try uploading your own catalogue and billing files.")
         return
     section("Confirm column mapping", "Review the suggestions and use the dropdowns to override any match.",
@@ -824,14 +852,17 @@ def main() -> None:
     for kind, (suffix, content) in uploads.items():
         try:
             frame = read_input(content, suffix)
-        except (ValueError, OSError, BadZipFile, InvalidFileException, KeyError, ParseError):
-            st.error(f"Could not read the {kind} file. Upload a CSV in UTF-8 or an XLSX workbook with headers in the first row.")
+        except UploadError as error:
+            logger.warning("Rejected %s upload (%d bytes): %s", kind, len(content), error)
+            st.error(f"Could not read the {kind} file. {error}")
             return
-        if frame.empty or not frame.columns.is_unique:
-            st.error(f"Check the {kind} file. It needs unique column names and at least one data row.")
+        required = sum(field.required for field in SCHEMAS[kind].values())
+        if len(frame.columns) < required:
+            st.error(f"The {kind} file has {len(frame.columns)} columns. The audit needs at least {required}. "
+                     f"Check for missing fields and use commas to separate CSV columns.")
             return
         frames[kind] = frame
-        tokens[kind] = sha256(suffix.encode() + content).hexdigest()
+        tokens[kind] = f"{suffix}:{sha256(content).hexdigest()}"
     batch = sha256(repr(tokens).encode()).hexdigest()[:16]
     assignments = confirm_mapping(frames, tokens, batch)
     if assignments is None:
@@ -840,9 +871,10 @@ def main() -> None:
     cleaned = {}
     has_problems = False
     for kind, frame in frames.items():
-        problems, cleaned[kind] = clean_input(frame, assignments[kind], kind)
+        problems, cleaned[kind] = clean_input(frame, assignments[kind], kind, fingerprint=tokens[kind])
         if problems:
             has_problems = True
+            logger.warning("%s input has %d validation problems", kind, len(problems))
             st.error(f"Please fix these {kind} values or check the column mapping, then confirm again.")
             for problem in problems[:8]:
                 message = problem.replace(" at index ", " on file rows ")
@@ -853,9 +885,16 @@ def main() -> None:
         st.warning("Enter a positive divisor, slab size and rate in the sidebar to run the audit.")
         return
     audit_id = sha256(repr((batch, assignments, rates)).encode()).hexdigest()[:16]
-    with st.spinner("Auditing shipments against the rate card…"):
-        results, summary, aggregate = audit_shipments(cleaned["catalogue"], cleaned["billing"], rates)
-    section("Audit results", "Compare the charges using the rate card shown in the sidebar.",
+    try:
+        with st.spinner("Auditing shipments against the rate card…"):
+            results, summary, aggregate = audit_shipments(
+                cleaned["catalogue"], cleaned["billing"], rates, fingerprint=audit_id,
+            )
+    except (ValueError, OverflowError, FloatingPointError) as error:
+        logger.warning("Could not calculate audit for %d billing rows (%s)", len(cleaned["billing"]), type(error).__name__)
+        st.error("The audit could not calculate these charges. Check for extreme weight, dimension or rate values.")
+        return
+    section("Audit results", "All amounts use the illustrative rate assumptions shown in the sidebar.",
             step="STEP 03", anchor="results")
     metrics(summary)
     missing = sum(item["catalogue_missing"] for item in results["evidence"])
@@ -865,7 +904,7 @@ def main() -> None:
     shipment_findings(results, audit_id, aggregate["by_cause"], rates.volumetric_divisor)
     packaging_advice(aggregate["by_cause"], results["date"])
     findings = show_explanations(aggregate, audit_id)
-    dispute_section(results, findings, audit_id)
+    dispute_section(results, findings, audit_id, rates)
 
 
 if __name__ == "__main__":

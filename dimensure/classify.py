@@ -110,9 +110,13 @@ def classify_shipments(df: pd.DataFrame, rate_card: RateCard) -> pd.DataFrame:
     variation, observations = _sku_variation(carrier, result["sku"], duplicate)
     consistent = variation.max(axis=1).le(DIMENSION_VARIATION_LIMIT)
 
-    amount = result["charged_amount"].astype(float).round(2)
-    declared_cost = result["expected_declared_cost"].round(2)
-    carrier_cost = result["expected_carrier_cost"].round(2)
+    raw_amount = result["charged_amount"].astype(float)
+    with np.errstate(over="ignore", invalid="ignore"):
+        amount = raw_amount.round(2)
+        declared_cost = result["expected_declared_cost"].round(2)
+        carrier_cost = result["expected_carrier_cost"].round(2)
+    if any(np.isinf(values).any() for values in (amount, declared_cost, carrier_cost)):
+        raise ValueError("A charge exceeds the supported calculation range.")
     carrier_loss = (amount - carrier_cost).round(2)
     declared_loss = (amount - declared_cost).round(2)
     carrier_error = ~duplicate & carrier_loss.gt(0)
@@ -170,6 +174,9 @@ def summarise(results: pd.DataFrame) -> AuditSummary:
     """Summarise billing rows and rank SKUs by total flagged loss."""
     flagged = results.loc[results["bucket"].ne("NONE")]
     totals = flagged.groupby("bucket")["loss_rs"].sum()
+    loss = totals.sum(skipna=False)
+    if not np.isfinite(loss):
+        raise ValueError("The total losses exceed the supported calculation range.")
     top = (
         flagged.groupby("sku", as_index=False)
         .agg(flagged_count=("loss_rs", "size"), loss_rs=("loss_rs", "sum"))
@@ -180,7 +187,7 @@ def summarise(results: pd.DataFrame) -> AuditSummary:
     return {
         "shipments_audited": len(results),
         "flagged_count": len(flagged),
-        "total_loss_rs": round(float(totals.sum()), 2),
+        "total_loss_rs": round(float(loss), 2),
         "recoverable_total_rs": round(float(totals.get("RECOVERABLE", 0.0)), 2),
         "preventable_total_rs": round(float(totals.get("PREVENTABLE", 0.0)), 2),
         "top_offending_skus": top.to_dict("records"),

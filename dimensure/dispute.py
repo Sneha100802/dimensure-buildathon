@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TypedDict
 
 from openpyxl import Workbook
+from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 import pandas as pd
@@ -18,7 +19,8 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.pdfgen.canvas import Canvas
 from reportlab.platypus import CondPageBreak, Flowable, LongTable, Paragraph, SimpleDocTemplate, Spacer, TableStyle
 
-from .formatting import DUPLICATE_CHARGE_NOTE, format_rupees, format_weight
+from .config import RateCard
+from .formatting import DUPLICATE_CHARGE_NOTE, RATE_BASIS, format_rupees, format_weight
 
 
 NAVY = "#0F1B33"
@@ -154,7 +156,7 @@ def _page_footer(canvas: Canvas, document: SimpleDocTemplate) -> None:
     canvas.line(MARGIN, 29, A4[0] - MARGIN, 29)
     canvas.setFillColor(MUTED)
     canvas.setFont("Helvetica", 8)
-    canvas.drawString(MARGIN, 17, "Courier billing dispute")
+    canvas.drawString(MARGIN, 17, f"{RATE_BASIS} apply to all amounts")
     canvas.drawRightString(A4[0] - MARGIN, 17, f"Page {document.page}")
     canvas.restoreState()
 
@@ -227,6 +229,7 @@ def generate_dispute_pdf(
     seller_details: SellerDetails | None = None,
     explanation: str = "",
     draft: str = "",
+    rate_card: RateCard | None = None,
     destination: str | Path | None = None,
 ) -> bytes:
     """Render an A4 claim, placing the supplied draft before its paginated AWB schedule."""
@@ -273,6 +276,15 @@ def generate_dispute_pdf(
         Spacer(1, 12),
         Paragraph(f"Total refund requested &nbsp; {format_rupees(claim['total_refund_rs'])}", refund),
     ])
+    if rate_card is not None:
+        story.extend([
+            Spacer(1, 7),
+            Paragraph(
+                f"{RATE_BASIS} use a divisor of {rate_card.volumetric_divisor:g}, "
+                f"{format_weight(rate_card.slab_kg)} slabs and {format_rupees(rate_card.rate_per_slab)} per slab.",
+                body,
+            ),
+        ])
     if explanation.strip():
         for paragraph in explanation.strip().split("\n\n"):
             story.extend([Spacer(1, 9), Paragraph(escape(paragraph).replace("\n", "<br/>"), body)])
@@ -289,9 +301,16 @@ def generate_dispute_pdf(
     return _deliver(output.getvalue(), destination)
 
 
-def _findings_for_export(results: pd.DataFrame) -> pd.DataFrame:
+def _findings_for_export(results: pd.DataFrame, rate_card: RateCard | None) -> pd.DataFrame:
     """Keep flagged rows and serialize machine-readable evidence as JSON."""
     findings = results.loc[results["bucket"].isin(EXPORT_BUCKETS.values())].copy()
+    if rate_card is not None:
+        findings = findings.assign(
+            rate_basis=RATE_BASIS,
+            assumed_volumetric_divisor=rate_card.volumetric_divisor,
+            assumed_slab_kg=rate_card.slab_kg,
+            assumed_rate_per_slab_rs=rate_card.rate_per_slab,
+        )
     if "evidence" in findings:
         findings["evidence"] = findings["evidence"].map(
             lambda value: json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
@@ -307,39 +326,59 @@ def _csv_value(value: object) -> object:
     return value
 
 
-def export_findings_csv(results: pd.DataFrame, destination: str | Path | None = None) -> bytes:
+def export_findings_csv(
+    results: pd.DataFrame, destination: str | Path | None = None, *, rate_card: RateCard | None = None
+) -> bytes:
     """Export recoverable and preventable findings in one UTF-8 CSV."""
-    findings = _findings_for_export(results)
+    findings = _findings_for_export(results, rate_card)
     for column in findings.select_dtypes(include=["object", "string"]).columns:
         findings[column] = findings[column].map(_csv_value)
     findings.columns = [_csv_value(column) for column in findings.columns]
     return _deliver(findings.to_csv(index=False).encode("utf-8-sig"), destination)
 
 
-def export_findings_excel(results: pd.DataFrame, destination: str | Path | None = None) -> bytes:
+def export_findings_excel(
+    results: pd.DataFrame, destination: str | Path | None = None, *, rate_card: RateCard | None = None
+) -> bytes:
     """Export findings into separate Recoverable and Preventable XLSX worksheets."""
-    findings = _findings_for_export(results)
-    workbook = Workbook()
-    workbook.remove(workbook.active)
-    money_columns = {"charged_amount", "expected_declared_cost", "expected_carrier_cost", "loss_rs"}
+    findings = _findings_for_export(results, rate_card)
+    workbook = Workbook(write_only=True)
+    money_columns = {
+        "charged_amount", "expected_declared_cost", "expected_carrier_cost", "loss_rs", "assumed_rate_per_slab_rs",
+    }
+    header_fill = PatternFill("solid", fgColor=NAVY.removeprefix("#"))
+    header_font = Font(color="FFFFFF", bold=True)
+    header_alignment = Alignment(vertical="center")
     for (sheet_name, bucket), accent in zip(EXPORT_BUCKETS.items(), (TEAL, ORANGE), strict=True):
         sheet = workbook.create_sheet(sheet_name)
         sheet.sheet_properties.tabColor = accent.removeprefix("#")
-        sheet.append(list(findings.columns))
-        for cell in sheet[1]:
-            cell.data_type = "s"
-            cell.fill = PatternFill("solid", fgColor=NAVY.removeprefix("#"))
-            cell.font = Font(color="FFFFFF", bold=True)
-            cell.alignment = Alignment(vertical="center")
-
         selection = findings.loc[findings["bucket"].eq(bucket)]
-        for row_index, row in enumerate(selection.itertuples(index=False, name=None), start=2):
-            for column_index, (column, value) in enumerate(zip(selection.columns, row, strict=True), start=1):
+        for index, column in enumerate(findings.columns, start=1):
+            length = selection[column].astype("string").str.len().max()
+            width = max(len(column), int(length) if pd.notna(length) else 0) + 3
+            sheet.column_dimensions[get_column_letter(index)].width = min(max(width, 13), 48)
+        sheet.freeze_panes = "A2"
+        sheet.auto_filter.ref = f"A1:{get_column_letter(len(findings.columns))}{len(selection) + 1}"
+        sheet.row_dimensions[1].height = 22
+        headers = []
+        for column in findings.columns:
+            cell = WriteOnlyCell(sheet, value=column)
+            cell.data_type = "s"
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = header_alignment
+            headers.append(cell)
+        sheet.append(headers)
+
+        for row in selection.itertuples(index=False, name=None):
+            cells = []
+            for column, value in zip(selection.columns, row, strict=True):
                 if pd.isna(value):
+                    cells.append(None)
                     continue
                 if column == "date":
                     value = pd.Timestamp(value).date()
-                cell = sheet.cell(row=row_index, column=column_index, value=value)
+                cell = WriteOnlyCell(sheet, value=value)
                 if isinstance(value, str):
                     cell.data_type = "s"
                 if column == "date":
@@ -348,14 +387,8 @@ def export_findings_excel(results: pd.DataFrame, destination: str | Path | None 
                     cell.number_format = '"Rs. "#,##0.00'
                 elif column.endswith("_kg"):
                     cell.number_format = "0.0#####"
-
-        for index, column in enumerate(findings.columns, start=1):
-            length = selection[column].astype("string").str.len().max()
-            width = max(len(column), int(length) if pd.notna(length) else 0) + 3
-            sheet.column_dimensions[get_column_letter(index)].width = min(max(width, 13), 48)
-        sheet.freeze_panes = "A2"
-        sheet.auto_filter.ref = sheet.dimensions
-        sheet.row_dimensions[1].height = 22
+                cells.append(cell)
+            sheet.append(cells)
 
     output = BytesIO()
     workbook.save(output)

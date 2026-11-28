@@ -17,15 +17,20 @@ def _charge(
     rate_card: RateCard,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """Apply the rate card to one set of dimensions or an array of rows."""
-    volumetric_kg = np.prod(dimensions, axis=-1) / rate_card.volumetric_divisor
-    chargeable_kg = np.maximum(actual_kg, volumetric_kg)
-    ratio = chargeable_kg / rate_card.slab_kg
-    nearest = np.rint(ratio)
-    # Absorb arithmetic noise at positive slab boundaries, never at zero.
-    spacing = np.spacing(np.where(np.isfinite(ratio), ratio, 0.0))
-    at_boundary = (nearest > 0) & (np.abs(ratio - nearest) <= 2 * spacing)
-    slabs = np.ceil(np.where(at_boundary, nearest, ratio))
-    return slabs * rate_card.slab_kg, slabs * rate_card.rate_per_slab
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        volumetric_kg = np.prod(dimensions, axis=-1) / rate_card.volumetric_divisor
+        chargeable_kg = np.maximum(actual_kg, volumetric_kg)
+        ratio = chargeable_kg / rate_card.slab_kg
+        nearest = np.rint(ratio)
+        # Absorb arithmetic noise at positive slab boundaries, never at zero.
+        spacing = np.spacing(np.where(np.isfinite(ratio), ratio, 0.0))
+        at_boundary = (nearest > 0) & (np.abs(ratio - nearest) <= 2 * spacing)
+        slabs = np.ceil(np.where(at_boundary, nearest, ratio))
+        weight, cost = slabs * rate_card.slab_kg, slabs * rate_card.rate_per_slab
+    known = np.isfinite(actual_kg) & np.isfinite(dimensions).all(axis=-1)
+    if np.any(known & ~(np.isfinite(weight) & np.isfinite(cost))):
+        raise ValueError("The rate or measurements exceed the supported calculation range.")
+    return weight, cost
 
 
 def expected_weight_and_cost(

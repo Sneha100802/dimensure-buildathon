@@ -5,6 +5,7 @@ from collections.abc import Iterable
 
 
 DUPLICATE_CHARGE_NOTE = "Duplicate charge. This AWB was already billed once."
+RATE_BASIS = "Illustrative rate assumptions"
 
 
 def describe_divisor(lower: float, upper: float | None, configured: float) -> str:

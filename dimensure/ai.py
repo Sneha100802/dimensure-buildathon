@@ -26,9 +26,11 @@ from .schema import STANDARD_BILLING_SCHEMA, STANDARD_CATALOGUE_SCHEMA
 
 GEMINI_MODELS = ("gemini-3.1-flash-lite", "gemini-3.5-flash")
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-CACHE_DIR = PROJECT_ROOT / ".cache"
+CACHE_DIR = Path(os.environ.get("DIMENSURE_AI_CACHE_DIR") or PROJECT_ROOT / ".cache")
 RETRY_BACKOFF_SECONDS = 0.25
+MAX_REQUEST_BYTES = 64 * 1024
 logger = logging.getLogger(__name__)
+_LOG_CREDENTIAL = re.compile(r"AIza[A-Za-z0-9_-]{35}|sk-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16}")
 
 Kind = Literal["catalogue", "billing"]
 Cause = Literal["CARRIER_ERROR", "DUPLICATE", "CATALOGUE_WRONG", "OVERSIZED_BOX"]
@@ -179,7 +181,10 @@ def _api_key() -> str:
     """Read the explicit environment setting or the project .env file."""
     key = os.environ.get("GEMINI_API_KEY")
     if key is None:
-        key = dotenv_values(PROJECT_ROOT / ".env").get("GEMINI_API_KEY")
+        try:
+            key = dotenv_values(PROJECT_ROOT / ".env", interpolate=False).get("GEMINI_API_KEY")
+        except OSError as error:
+            logger.warning("Gemini credentials could not be read (%s). Using offline mode.", type(error).__name__)
     return (key or "").strip()
 
 
@@ -202,6 +207,12 @@ def _save_response(path: Path, response: BaseModel) -> None:
                 pass
 
 
+def _log_detail(value: object, key: str) -> str:
+    """Keep provider diagnostics readable while masking credential-shaped values."""
+    message = str(value).replace(key, "[redacted]").replace("\r", "\\r").replace("\n", "\\n")
+    return _LOG_CREDENTIAL.sub("[redacted]", message)[:1500]
+
+
 def _request(
     payload: dict[str, Any],
     instruction: str,
@@ -213,7 +224,15 @@ def _request(
     if not key:
         return None
 
-    contents = json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False)
+    try:
+        contents = json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False)
+        if len(contents.encode("utf-8")) > MAX_REQUEST_BYTES:
+            logger.warning("Gemini %s evidence exceeds the request size limit. Using offline mode.", schema.__name__)
+            return None
+    except (TypeError, ValueError) as error:
+        logger.warning("Gemini %s evidence could not be encoded (%s). Using offline mode.",
+                       schema.__name__, type(error).__name__)
+        return None
     signature = json.dumps(
         [GEMINI_MODELS, instruction, schema.model_json_schema(), contents], sort_keys=True
     )
@@ -222,8 +241,10 @@ def _request(
         cached = schema.model_validate_json(path.read_text(encoding="utf-8"))
         validate(cached)
         return cached
-    except (OSError, ValueError):
+    except OSError:
         pass
+    except ValueError:
+        logger.warning("Ignoring an invalid cached Gemini %s response", schema.__name__)
 
     try:
         options = types.HttpOptions(
@@ -239,7 +260,7 @@ def _request(
                     response = client.models.generate_content(model=model, contents=contents, config=config)
                 except Exception as error:
                     status = getattr(error, "code", None)
-                    detail = str(getattr(error, "details", error)).replace(key, "[redacted]")
+                    detail = _log_detail(getattr(error, "details", error), key)
                     logger.warning(
                         "Gemini %s request failed on %s (%s): %s",
                         schema.__name__, model, f"HTTP {status}" if status is not None else type(error).__name__,
@@ -254,20 +275,20 @@ def _request(
                 except ValidationError as error:
                     logger.warning(
                         "Gemini %s JSON/schema validation failed on %s: %s",
-                        schema.__name__, model, error.errors(include_input=False, include_url=False),
+                        schema.__name__, model, _log_detail(error.errors(include_input=False, include_url=False), key),
                     )
                     return None
                 try:
                     validate(parsed)
                 except (TypeError, ValueError) as error:
                     logger.warning("Gemini %s response rejected on %s: %s", schema.__name__, model,
-                                   str(error).replace(key, "[redacted]"))
+                                   _log_detail(error, key))
                     return None
                 _save_response(path, parsed)
                 return parsed
     except Exception as error:
         logger.warning("Gemini %s client failed (%s): %s", schema.__name__, type(error).__name__,
-                       str(error).replace(key, "[redacted]"))
+                       _log_detail(error, key))
         return None
     return None
 
@@ -415,26 +436,23 @@ def explain_findings(summary_dict: dict[str, Any]) -> dict[str, Any]:
         return {"findings": [], "source": "offline"}
 
     facts = {cause: _finding_facts(cause, evidence) for cause, evidence in aggregate.by_cause.items()}
-    sku_names = {sku.sku for sku in aggregate.top_offending_skus}
-    sku_names.update(sku.sku for evidence in aggregate.by_cause.values() for sku in evidence.skus)
-    # Short letter-only labels can also be ordinary words in the model's prose.
-    sku_names = {sku for sku in sku_names if len(sku) > 2 or not sku.isalpha()}
-    sku_pattern = (
-        re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, sorted(sku_names))) + r")(?!\w)", re.IGNORECASE)
-        if sku_names else None
-    )
-
-    def figures(prose: str) -> dict[Decimal, str]:
-        if sku_pattern is not None:
-            prose = sku_pattern.sub("", prose)
-        return {Decimal(token.replace(",", "")): token for token in _FIGURE.findall(prose)}
-
-    allowed_figures = {cause: figures(text) for cause, text in facts.items()}
 
     def validate(response: _Findings) -> None:
         found = [finding.cause for finding in response.findings]
         if len(found) != len(causes) or set(found) != causes:
             raise ValueError(f"Expected one entry for {sorted(causes)}. Received {found}.")
+        sku_names = {sku.sku for sku in aggregate.top_offending_skus}
+        sku_names.update(sku.sku for evidence in aggregate.by_cause.values() for sku in evidence.skus)
+        # Short letter-only labels can also be ordinary words in the model's prose.
+        identifiers = sorted(re.escape(sku) for sku in sku_names if len(sku) > 2 or not sku.isalpha())
+        sku_pattern = re.compile(r"(?<!\w)(?:" + "|".join(identifiers) + r")(?!\w)", re.IGNORECASE) if identifiers else None
+
+        def figures(prose: str) -> dict[Decimal, str]:
+            if sku_pattern is not None:
+                prose = sku_pattern.sub("", prose)
+            return {Decimal(token.replace(",", "")): token for token in _FIGURE.findall(prose)}
+
+        allowed_figures = {cause: figures(text) for cause, text in facts.items()}
         kept_prose = False
         for finding in response.findings:
             placeholders = _PLACEHOLDER.findall(finding.explanation)

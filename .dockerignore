@@ -1,0 +1,13 @@
+**
+!requirements.txt
+!app.py
+!.streamlit/
+!.streamlit/config.toml
+!dimensure/
+!dimensure/*.py
+!config/
+!config/rate_card.yaml
+!data/
+!data/catalogue.csv
+!data/billing_alt_format.csv
+**/__pycache__/
