@@ -1,6 +1,6 @@
 """Classify shipment losses and aggregate them for the billing audit."""
 
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 import numpy as np
 import pandas as pd
@@ -29,6 +29,32 @@ class AuditSummary(TypedDict):
     total_loss_rs: float
     recoverable_total_rs: float
     preventable_total_rs: float
+    top_offending_skus: list[SkuLoss]
+
+
+class SkuFinding(SkuLoss):
+    """Package measurements and loss for a preventable cause and SKU."""
+
+    declared_dimensions_cm: dict[str, float | None]
+    carrier_dimensions_cm: dict[str, float | None]
+    dimension_difference_pct: NotRequired[dict[str, float | None]]
+    average_loss_rs: float
+
+
+class CauseFinding(TypedDict):
+    """Loss totals with the supporting evidence for a cause."""
+
+    flagged_count: int
+    loss_rs: float
+    most_common_implied_divisor: NotRequired[float | None]
+    extra_slab_count: NotRequired[int]
+    skus: NotRequired[list[SkuFinding]]
+
+
+class FindingsSummary(TypedDict):
+    """Aggregates that can be displayed or sent to the explanation service."""
+
+    by_cause: dict[str, CauseFinding]
     top_offending_skus: list[SkuLoss]
 
 
@@ -125,6 +151,7 @@ def classify_shipments(df: pd.DataFrame, rate_card: RateCard) -> pd.DataFrame:
             "catalogue_missing": actual.isna() & declared.isna().all(axis=1),
             "audit_complete": audit_complete,
             "carrier_error_sub_cause": sub_cause,
+            "extra_slab": carrier_error & one_extra,
         }
     )
     result["evidence"] = [
@@ -160,12 +187,51 @@ def summarise(results: pd.DataFrame) -> AuditSummary:
     }
 
 
-def summarise_findings(results: pd.DataFrame) -> dict[str, object]:
-    """Supply cause totals and top SKU aggregates to the findings explainer."""
+def _package_findings(shipments: pd.DataFrame, *, catalogue_wrong: bool) -> list[SkuFinding]:
+    """Summarise flagged parcels per SKU and preserve the source dimension order."""
+    grouped = shipments.groupby("sku", sort=True)
+    declared = grouped[list(DECLARED_DIMENSIONS)].median()
+    carrier_group = grouped[list(CARRIER_DIMENSIONS)]
+    carrier = carrier_group.median() if catalogue_wrong else carrier_group.mean()
+    carrier.columns = declared.columns
+    loss = grouped["loss_rs"].agg(flagged_count="size", loss_rs="sum", average_loss_rs="mean").round(2)
+    declared_rows = _evidence_records(declared.round(2))
+    carrier_rows = _evidence_records(carrier.round(2))
+    difference = (carrier - declared).div(declared.mask(declared.eq(0))).mul(100)
+    difference_rows = _evidence_records(difference.round(2))
+
+    findings: list[SkuFinding] = []
+    for total, declared_dims, carrier_dims, changes in zip(
+        loss.reset_index().to_dict("records"), declared_rows, carrier_rows, difference_rows, strict=True,
+    ):
+        finding: SkuFinding = {
+            **total, "declared_dimensions_cm": declared_dims, "carrier_dimensions_cm": carrier_dims,
+        }
+        if catalogue_wrong:
+            finding["dimension_difference_pct"] = changes
+        findings.append(finding)
+    return findings
+
+
+def summarise_findings(results: pd.DataFrame) -> FindingsSummary:
+    """Aggregate cause evidence and top SKU totals without sending shipment rows."""
     flagged = results.loc[results["bucket"].ne("NONE")]
-    causes = flagged.groupby("category")["loss_rs"].agg(flagged_count="size", loss_rs="sum")
-    causes["loss_rs"] = causes["loss_rs"].round(2)
+    causes: dict[str, CauseFinding] = {}
+    for cause, shipments in flagged.groupby("category", sort=True):
+        finding: CauseFinding = {
+            "flagged_count": len(shipments),
+            "loss_rs": round(float(shipments["loss_rs"].sum()), 2),
+        }
+        if cause == "CARRIER_ERROR":
+            evidence = pd.DataFrame.from_records(shipments["evidence"].tolist())
+            # A billed slab gives a divisor range. Summarise the observed lower bounds.
+            modes = evidence["implied_divisor"].astype(float).round(2).mode()
+            finding["most_common_implied_divisor"] = float(modes.iloc[0]) if not modes.empty else None
+            finding["extra_slab_count"] = int(evidence["extra_slab"].sum())
+        elif cause in {"CATALOGUE_WRONG", "OVERSIZED_BOX"}:
+            finding["skus"] = _package_findings(shipments, catalogue_wrong=cause == "CATALOGUE_WRONG")
+        causes[cause] = finding
     return {
-        "by_cause": causes.to_dict("index"),
+        "by_cause": causes,
         "top_offending_skus": summarise(results)["top_offending_skus"],
     }

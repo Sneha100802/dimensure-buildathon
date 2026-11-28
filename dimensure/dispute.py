@@ -18,7 +18,7 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.pdfgen.canvas import Canvas
 from reportlab.platypus import CondPageBreak, Flowable, LongTable, Paragraph, SimpleDocTemplate, Spacer, TableStyle
 
-from .formatting import format_rupees, format_weight
+from .formatting import DUPLICATE_CHARGE_NOTE, format_rupees, format_weight
 
 
 NAVY = "#0F1B33"
@@ -62,6 +62,7 @@ class ClaimRow(TypedDict):
     expected_amount: float | None
     charged_amount: float
     loss_rs: float
+    duplicate_charge: bool
 
 
 class ClaimSummary(TypedDict):
@@ -94,8 +95,9 @@ def summarise_recoverable_rows(results: pd.DataFrame) -> ClaimSummary:
                 "expected_weight_kg": None if duplicate else _optional_float(row.expected_carrier_kg),
                 "charged_weight_kg": _optional_float(row.charged_weight_kg),
                 "expected_amount": 0.0 if duplicate else _optional_float(row.expected_carrier_cost),
-                "charged_amount": float(row.charged_amount),
+                "charged_amount": float(row.loss_rs if duplicate else row.charged_amount),
                 "loss_rs": float(row.loss_rs),
+                "duplicate_charge": duplicate,
             }
         )
     return {"rows": rows, "total_refund_rs": round(float(claims["loss_rs"].sum()), 2)}
@@ -175,14 +177,21 @@ def _claim_table(rows: list[ClaimRow], width: float) -> LongTable:
     ]
     for row in rows:
         expected_amount = row["expected_amount"]
+        duplicate = row["duplicate_charge"]
+        awb_text = escape(row["awb"])
+        if duplicate:
+            awb_text += f"<br/>{DUPLICATE_CHARGE_NOTE}"
+        expected_weights = (
+            "-" if duplicate else f"{_weight_cell(row['declared_weight_kg'])} / {_weight_cell(row['expected_weight_kg'])}"
+        )
         cells.append(
             [
-                Paragraph(escape(row["awb"]), awb_style),
+                Paragraph(awb_text, awb_style),
                 row["date"] or "-",
-                f"{_weight_cell(row['declared_weight_kg'])} / {_weight_cell(row['expected_weight_kg'])}",
+                expected_weights,
                 _weight_cell(row["charged_weight_kg"]),
                 format_rupees(row["charged_amount"]),
-                format_rupees(expected_amount) if expected_amount is not None else "-",
+                format_rupees(expected_amount) if not duplicate and expected_amount is not None else "-",
                 format_rupees(row["loss_rs"]),
             ]
         )
@@ -217,9 +226,10 @@ def generate_dispute_pdf(
     *,
     seller_details: SellerDetails | None = None,
     explanation: str = "",
+    draft: str = "",
     destination: str | Path | None = None,
 ) -> bytes:
-    """Render an A4 dispute PDF with editable seller details and a paginated AWB schedule."""
+    """Render an A4 claim, placing the supplied draft before its paginated AWB schedule."""
     claim = summarise_recoverable_rows(results)
     output = BytesIO()
     document = SimpleDocTemplate(
@@ -235,21 +245,34 @@ def generate_dispute_pdf(
     heading = ParagraphStyle(
         "Schedule", parent=body, fontName="Helvetica-Bold", fontSize=12, leading=16
     )
-    note = ParagraphStyle("Note", parent=body, fontSize=9, leading=12, textColor=MUTED)
     story = [
         Paragraph("Courier billing dispute", title),
         Spacer(1, 16),
         _SellerForm(seller_details or SellerDetails()),
-        Paragraph("Dear Courier Billing Team,", body),
-        Spacer(1, 7),
-        Paragraph(
-            "Please review the shipment charges below and apply a credit for the differences shown."
-            if claim["rows"] else "The audit identified no recoverable charges.",
-            body,
-        ),
+    ]
+    if draft.strip():
+        # The rendered draft has text rows for email. The PDF presents those same rows as a table.
+        prose = "\n".join(
+            line for line in draft.splitlines()
+            if not (line.startswith("- AWB ") and " | Refund " in line)
+        )
+        for paragraph in prose.strip().split("\n\n"):
+            if paragraph.strip():
+                story.extend([Spacer(1, 7), Paragraph(escape(paragraph).replace("\n", "<br/>"), body)])
+    else:
+        story.extend([
+            Paragraph("Dear Courier Billing Team,", body),
+            Spacer(1, 7),
+            Paragraph(
+                "Please review the shipment charges below and apply a credit for the differences shown."
+                if claim["rows"] else "The audit identified no recoverable charges.",
+                body,
+            ),
+        ])
+    story.extend([
         Spacer(1, 12),
         Paragraph(f"Total refund requested &nbsp; {format_rupees(claim['total_refund_rs'])}", refund),
-    ]
+    ])
     if explanation.strip():
         for paragraph in explanation.strip().split("\n\n"):
             story.extend([Spacer(1, 9), Paragraph(escape(paragraph).replace("\n", "<br/>"), body)])
@@ -260,12 +283,8 @@ def generate_dispute_pdf(
             Paragraph("Disputed shipments", heading),
             _claim_table(claim["rows"], document.width - 12),
         ])
-        if any(row["expected_amount"] == 0 and row["expected_weight_kg"] is None for row in claim["rows"]):
-            story.extend([
-                Spacer(1, 6),
-                Paragraph("A repeated charge has no additional expected shipment weight or cost.", note),
-            ])
-    story.extend([Spacer(1, 12), Paragraph("Kind regards,<br/>The Seller", body)])
+    if not draft.strip():
+        story.extend([Spacer(1, 12), Paragraph("Kind regards,<br/>The Seller", body)])
     document.build(story, onFirstPage=_page_footer, onLaterPages=_page_footer)
     return _deliver(output.getvalue(), destination)
 

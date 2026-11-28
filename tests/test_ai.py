@@ -174,44 +174,89 @@ def test_timeout_retries_backup_and_dotenv_key_is_used(
     assert generate.call_args.kwargs["model"] == "gemini-3.5-flash"
 
 
-def test_findings_send_only_aggregates_and_explain_every_cause(client: MagicMock) -> None:
+def test_findings_send_only_aggregates_and_explain_every_cause(
+    client: MagicMock, caplog: pytest.LogCaptureFixture
+) -> None:
     results = pd.DataFrame(
         [
             {"awb": "SENSITIVE-1", "sku": "A", "category": "DUPLICATE", "bucket": "RECOVERABLE", "loss_rs": 40.0},
-            {"awb": "SENSITIVE-2", "sku": "B", "category": "OVERSIZED_BOX", "bucket": "PREVENTABLE", "loss_rs": 80.0},
+            {"awb": "SENSITIVE-2", "sku": "BOX-01", "category": "OVERSIZED_BOX", "bucket": "PREVENTABLE",
+             "loss_rs": 80.0, "length_cm": 12, "width_cm": 10, "height_cm": 3,
+             "carrier_length_cm": 24, "carrier_width_cm": 16, "carrier_height_cm": 10},
         ]
     )
     summary = summarise_findings(results)
     summary["raw_rows"] = results.to_dict("records")
     generate = client.return_value.__enter__.return_value.models.generate_content
     duplicate = {
-        "cause": "DUPLICATE", "explanation": "A billing line was repeated.",
+        "cause": "DUPLICATE", "explanation": "A billing line was repeated. [[EVIDENCE]]",
         "likely_reason": "The AWB was reused.", "recommended_fix": "Request a credit.",
     }
     oversized_box = {
-        "cause": "OVERSIZED_BOX", "explanation": "Large packaging increased the charge.",
+        "cause": "OVERSIZED_BOX", "explanation": "Large packaging increased the charge. [[EVIDENCE]]",
         "likely_reason": "Box sizes vary.", "recommended_fix": "Standardise packaging.",
     }
     answer = {"findings": [duplicate, oversized_box]}
     generate.return_value = SimpleNamespace(text=json.dumps(answer))
 
-    assert ai.explain_findings(summary) == {**answer, "source": "gemini"}
+    online = ai.explain_findings(summary)
+    assert online["source"] == "gemini"
+    assert online["findings"][0]["explanation"] == (
+        "A billing line was repeated. The audit found 1 duplicate AWB charge totalling Rs. 40.00."
+    )
+    evidence = "SKU BOX-01 had 1 affected parcel, with declared 12 × 10 × 3 cm and average billed box 24 × 16 × 10 cm."
+    assert evidence in online["findings"][1]["explanation"]
+    assert "Average loss was Rs. 80.00 per parcel and Rs. 80.00 in total." in online["findings"][1]["explanation"]
     request = generate.call_args.kwargs
     payload = json.loads(request["contents"])
     assert set(payload) == {"by_cause", "top_offending_skus"}
     assert payload["by_cause"]["DUPLICATE"] == {"flagged_count": 1, "loss_rs": 40.0}
+    assert payload["by_cause"]["OVERSIZED_BOX"]["skus"][0]["sku"] == "BOX-01"
+    assert payload["by_cause"]["OVERSIZED_BOX"]["skus"][0]["average_loss_rs"] == 80.0
     assert "SENSITIVE" not in request["contents"]
     assert "never calculate or invent figures" in request["config"].system_instruction
     example = json.loads(request["config"].system_instruction.split("Example: ", 1)[1])
     assert set(example["findings"][0]) == set(duplicate)
 
     (next(ai.CACHE_DIR.glob("*.json"))).write_text("bad cached JSON", encoding="utf-8")
-    generate.return_value = SimpleNamespace(text=json.dumps({"findings": [duplicate]}))
+    invented = {**duplicate, "explanation": "The claim is worth Rs. 900. [[EVIDENCE]]"}
+    generate.return_value = SimpleNamespace(text=json.dumps({"findings": [invented, oversized_box]}))
     result = ai.explain_findings(summary)
     assert result["source"] == "offline"
     fallback = result["findings"]
     assert {item["cause"] for item in fallback} == {"DUPLICATE", "OVERSIZED_BOX"}
-    assert fallback[0]["explanation"] != duplicate["explanation"]
+    assert "900" not in fallback[0]["explanation"]
+    assert "1 duplicate AWB charge totalling Rs. 40.00" in fallback[0]["explanation"]
+    assert evidence in fallback[1]["explanation"]
+    assert "DUPLICATE.explanation cited figures absent from the audit evidence: ['900']" in caplog.text
+
+
+def test_findings_keeps_gemini_advice_when_it_echoes_supplied_numbers(client: MagicMock) -> None:
+    generate = client.return_value.__enter__.return_value.models.generate_content
+    generate.return_value = SimpleNamespace(text=json.dumps({"findings": [{
+        "cause": "CARRIER_ERROR",
+        "explanation": "Thirty parcels were billed at the expected divisor of 2,880 and cost Rs. 1360.",
+        "likely_reason": "The billing system may use a different conversion.",
+        "recommended_fix": "Ask the carrier for a copy of its slab calculation.",
+    }]}))
+    result = ai.explain_findings({"by_cause": {"CARRIER_ERROR": {
+        "flagged_count": 30, "loss_rs": 1360.0, "most_common_implied_divisor": 2880, "extra_slab_count": 26,
+    }}})
+    assert result["source"] == "gemini"
+    finding = result["findings"][0]
+    assert "30 flagged shipments was Rs. 1,360.00" in finding["explanation"]
+    assert "minimum divisor consistent with those charges was 2,880" in finding["explanation"]
+    assert "expected divisor" not in finding["explanation"]
+    assert finding["recommended_fix"] == "Ask the carrier for a copy of its slab calculation."
+
+
+def test_findings_logs_json_schema_failure(client: MagicMock, caplog: pytest.LogCaptureFixture) -> None:
+    generate = client.return_value.__enter__.return_value.models.generate_content
+    generate.return_value = SimpleNamespace(text='{"findings": [')
+    result = ai.explain_findings({"by_cause": {"DUPLICATE": {"flagged_count": 5, "loss_rs": 520.0}}})
+    assert result["source"] == "offline"
+    assert "JSON/schema validation failed" in caplog.text
+    assert "Invalid JSON" in caplog.text
 
 
 def test_dispute_online_inserts_values_locally_and_reuses_template(client: MagicMock) -> None:

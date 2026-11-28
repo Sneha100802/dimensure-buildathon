@@ -22,6 +22,7 @@ from dimensure.dispute import (
     generate_dispute_pdf,
     summarise_recoverable_rows,
 )
+from dimensure.formatting import DUPLICATE_CHARGE_NOTE, format_rupees
 
 
 @pytest.fixture(scope="module")
@@ -48,15 +49,36 @@ def test_claim_summary_prepares_values_for_offline_letter(
         "awb": "AWB000000005", "date": "2026-10-01", "declared_weight_kg": 2.5,
         "expected_weight_kg": 2.5, "charged_weight_kg": 3.5,
         "expected_amount": 200.0, "charged_amount": 280.0, "loss_rs": 80.0,
+        "duplicate_charge": False,
     }
     duplicate_result = results.loc[results["category"].eq("DUPLICATE")].iloc[0]
     duplicate = next(row for row in claim["rows"] if row["awb"] == duplicate_result.awb)
     assert duplicate["expected_amount"] == 0
     assert duplicate["expected_weight_kg"] is None
     assert duplicate["loss_rs"] == duplicate["charged_amount"]
+    assert duplicate["duplicate_charge"] is True
     letter = dispute_letter(claim)["letter"]
     assert "AWB000000005 (2026-10-01) | Declared 2.5 kg" in letter
     assert "Rs. 1,880.00" in letter
+    duplicate_line = next(line for line in letter.splitlines() if duplicate["awb"] in line)
+    assert DUPLICATE_CHARGE_NOTE in duplicate_line
+    assert "Expected Unavailable" not in duplicate_line
+    assert duplicate_line.endswith(f"Refund {format_rupees(duplicate['charged_amount'])}")
+
+
+def test_pdf_labels_duplicate_without_repeating_the_draft_row(
+    results: pd.DataFrame, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    duplicate = results.loc[results["category"].eq("DUPLICATE")].head(1)
+    claim = summarise_recoverable_rows(duplicate)
+    draft = dispute_letter(claim)["letter"]
+    reader = PdfReader(BytesIO(generate_dispute_pdf(duplicate, draft=draft)))
+    text = " ".join(reader.pages[0].extract_text().split())
+    assert text.count(claim["rows"][0]["awb"]) == 1
+    assert DUPLICATE_CHARGE_NOTE in text
+    assert "Rs. 0.00" not in text
+    assert text.count(format_rupees(claim["total_refund_rs"])) == 4
 
 
 def test_pdf_is_a4_has_editable_seller_fields_and_claim_text(

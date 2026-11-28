@@ -6,7 +6,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from dimensure.classify import classify_shipments, summarise
+from dimensure.classify import classify_shipments, summarise, summarise_findings
 from dimensure.config import RateCard, load_rate_card
 from dimensure.engine import add_expected_charges, expected_weight_and_cost
 
@@ -163,10 +163,25 @@ def test_carrier_loss_uses_carrier_expectation_and_reports_divisor_bounds(rate_c
     assert first["implied_divisor"] == 2500
     assert first["implied_divisor_upper_exclusive"] == 3750
     assert first["carrier_error_sub_cause"] == "AMBIGUOUS"
+    assert first["extra_slab"] is True
     assert undercharge["implied_divisor"] is None
     assert multi_slab["carrier_error_sub_cause"] == "WRONG_DIVISOR"
+    assert multi_slab["extra_slab"] is False
     assert zero_volume["implied_divisor"] is None
     assert zero_volume["carrier_error_sub_cause"] == "SLAB_ROUNDING"
+    assert zero_volume["extra_slab"] is True
+
+
+def test_findings_summary_keeps_unavailable_evidence_json_safe(rate_card: RateCard) -> None:
+    source = pd.DataFrame([
+        shipment("A", sku="NO-VOLUME", amount=80, carrier_height=0),
+        {**shipment("B", sku="ZERO-HEIGHT", amount=80, carrier_height=15), "height_cm": 0},
+    ])
+    grouped = summarise_findings(classify_shipments(source, rate_card))["by_cause"]
+    assert grouped["CARRIER_ERROR"]["most_common_implied_divisor"] is None
+    assert grouped["CARRIER_ERROR"]["extra_slab_count"] == 1
+    assert grouped["CATALOGUE_WRONG"]["skus"][0]["dimension_difference_pct"]["height_cm"] is None
+    json.dumps(grouped, allow_nan=False)
 
 
 def test_summary_counts_buckets_and_ranks_skus(rate_card: RateCard) -> None:
@@ -232,3 +247,22 @@ def test_synthetic_billing_against_ground_truth(rate_card: RateCard) -> None:
     assert results.loc[matched, "awb"].tolist() == truth.loc[matched, "awb"].tolist()
     assert results.loc[matched, "category"].tolist() == truth.loc[matched, "true_cause"].tolist()
     assert results.loc[matched, "loss_rs"].tolist() == pytest.approx(truth.loc[matched, "true_loss_rs"])
+
+    causes = summarise_findings(results)["by_cause"]
+    assert causes["CARRIER_ERROR"] == {
+        "flagged_count": 30, "loss_rs": 1360.0, "most_common_implied_divisor": 2880.0, "extra_slab_count": 26,
+    }
+    assert causes["DUPLICATE"] == {"flagged_count": 5, "loss_rs": 520.0}
+    catalogue_issue = causes["CATALOGUE_WRONG"]["skus"][0]
+    assert catalogue_issue == {
+        "sku": "APP-01", "flagged_count": 20, "loss_rs": 800.0, "average_loss_rs": 40.0,
+        "declared_dimensions_cm": {"length_cm": 28, "width_cm": 22, "height_cm": 2},
+        "carrier_dimensions_cm": {"length_cm": 32, "width_cm": 25, "height_cm": 6},
+        "dimension_difference_pct": {"length_cm": 14.29, "width_cm": 13.64, "height_cm": 200},
+    }
+    oversized = causes["OVERSIZED_BOX"]["skus"][1]
+    assert oversized == {
+        "sku": "ELE-01", "flagged_count": 20, "loss_rs": 2040.0, "average_loss_rs": 102.0,
+        "declared_dimensions_cm": {"length_cm": 12, "width_cm": 10, "height_cm": 3},
+        "carrier_dimensions_cm": {"length_cm": 29.05, "width_cm": 20.85, "height_cm": 12.2},
+    }
