@@ -1,0 +1,238 @@
+"""Gemini tests with a mocked client and real offline fixture data."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pandas as pd
+import pytest
+from google.genai import errors
+
+from dimensure import ai
+from dimensure.classify import summarise_findings
+
+
+ALTERNATE_MAPPING = {
+    "awb": "Docket No",
+    "order_id": "Order Ref",
+    "sku": "Item Code",
+    "date": "Ship Date",
+    "charged_weight_kg": "Charged Wt (kg)",
+    "charged_amount": "Freight",
+    "carrier_length_cm": "Box L (cm)",
+    "carrier_width_cm": "Box W (cm)",
+    "carrier_height_cm": "Box H (cm)",
+}
+CLAIM = {
+    "rows": [
+        {
+            "awb": "AWB00112233",
+            "expected_weight_kg": 0.5,
+            "charged_weight_kg": 1.5,
+            "expected_amount": 40.0,
+            "charged_amount": 120.0,
+            "loss_rs": 80.0,
+        }
+    ],
+    "total_refund_rs": 80.0,
+}
+
+
+@pytest.fixture
+def client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> MagicMock:
+    """Mock the SDK and isolate cache and key from the developer's environment."""
+    constructor = MagicMock()
+    monkeypatch.setattr(ai.genai, "Client", constructor)
+    monkeypatch.setattr(ai, "CACHE_DIR", tmp_path / ".cache")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    return constructor
+
+
+@pytest.fixture
+def alternate() -> pd.DataFrame:
+    """Read the existing carrier export with renamed and inconsistent fields."""
+    return pd.read_csv(Path(__file__).resolve().parents[1] / "data" / "billing_alt_format.csv")
+
+
+def test_mapping_online_schema_samples_and_cache(client: MagicMock, alternate: pd.DataFrame) -> None:
+    generate = client.return_value.__enter__.return_value.models.generate_content
+    answer = {"mapping": ALTERNATE_MAPPING, "confidence": dict.fromkeys(ALTERNATE_MAPPING, 0.88)}
+    generate.return_value = SimpleNamespace(text=json.dumps(answer))
+
+    assert ai.map_columns(alternate, "billing") == answer
+    assert ai.map_columns(alternate, "billing") == answer
+    generate.assert_called_once()
+    options = client.call_args.kwargs["http_options"]
+    assert options.timeout == 15000
+    assert options.retry_options.attempts == 1
+    assert client.call_args.kwargs["api_key"] == "test-key"
+    request = generate.call_args.kwargs
+    assert request["model"] == "gemini-3.1-flash-lite"
+    assert request["config"].response_mime_type == "application/json"
+    assert request["config"].response_schema.model_validate(answer).model_dump() == answer
+    payload = json.loads(request["contents"])
+    assert payload["columns"] == alternate.columns.tolist()
+    assert len(payload["sample_rows"]) == 3
+    assert set(payload) == {"columns", "sample_rows"}
+    assert len(list(ai.CACHE_DIR.glob("*.json"))) == 1
+
+    changed_sample = alternate.copy()
+    changed_sample.loc[0, "Docket No"] = "changed"
+    assert ai.map_columns(changed_sample, "billing") == answer
+    assert generate.call_count == 2
+
+
+def test_offline_mapping_maps_fixture_and_reports_missing_required(
+    client: MagicMock, alternate: pd.DataFrame, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    result = ai.map_columns(alternate, "billing")
+    assert result["mapping"] == ALTERNATE_MAPPING
+    assert set(result["confidence"]) == set(ALTERNATE_MAPPING)
+    with pytest.raises(ai.ColumnMappingError, match="charged_amount"):
+        ai.map_columns(alternate.drop(columns="Freight"), "billing")
+    client.assert_not_called()
+
+
+def test_offline_catalogue_mapping_uses_fuzzy_match_and_rejects_duplicate_headers(
+    client: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    source = pd.DataFrame(columns=["Item Code", "Product Name", "Lenght", "Width", "Height", "Actual Wt"])
+    result = ai.map_columns(source, "catalogue")
+    assert result["mapping"]["length_cm"] == "Lenght"
+    assert 0.8 <= result["confidence"]["length_cm"] < 0.97
+    with pytest.raises(ai.ColumnMappingError, match="unique"):
+        ai.map_columns(pd.DataFrame(columns=["name", "name"]), "catalogue")
+    client.assert_not_called()
+
+
+@pytest.mark.parametrize("bad_response", ["syntax", "duplicate", "missing", "confidence", "unknown"])
+def test_invalid_response_uses_offline_mapping(
+    client: MagicMock, alternate: pd.DataFrame, bad_response: str
+) -> None:
+    generate = client.return_value.__enter__.return_value.models.generate_content
+    mapping = ALTERNATE_MAPPING.copy()
+    confidence = dict.fromkeys(mapping, 0.5)
+    if bad_response == "duplicate":
+        mapping["awb"] = mapping["order_id"]
+    elif bad_response == "missing":
+        del mapping["awb"]
+    elif bad_response == "confidence":
+        confidence["awb"] = 2.0
+    elif bad_response == "unknown":
+        mapping["awb"] = "Unseen Header"
+    text = "not JSON" if bad_response == "syntax" else json.dumps(
+        {"mapping": mapping, "confidence": confidence}
+    )
+    generate.return_value = SimpleNamespace(text=text)
+
+    result = ai.map_columns(alternate, "billing")
+    assert result["mapping"] == ALTERNATE_MAPPING
+    assert result["confidence"]["awb"] == 0.97
+    generate.assert_called_once()
+    assert list(ai.CACHE_DIR.glob("*.json")) == []
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_retryable_error_backs_off_then_falls_back(
+    client: MagicMock, alternate: pd.DataFrame, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    delay = MagicMock()
+    monkeypatch.setattr(ai, "sleep", delay)
+    generate = client.return_value.__enter__.return_value.models.generate_content
+    generate.side_effect = [errors.APIError(status, {"message": "Busy"}), TimeoutError()]
+
+    assert ai.map_columns(alternate, "billing")["mapping"] == ALTERNATE_MAPPING
+    assert [call.kwargs["model"] for call in generate.call_args_list] == [
+        "gemini-3.1-flash-lite", "gemini-3.5-flash",
+    ]
+    delay.assert_called_once_with(ai.RETRY_BACKOFF_SECONDS)
+
+
+def test_timeout_retries_backup_and_dotenv_key_is_used(
+    client: MagicMock, alternate: pd.DataFrame, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY")
+    monkeypatch.setattr(ai, "PROJECT_ROOT", tmp_path)
+    (tmp_path / ".env").write_text("GEMINI_API_KEY=local-test-key\n", encoding="utf-8")
+    generate = client.return_value.__enter__.return_value.models.generate_content
+    answer = {"mapping": ALTERNATE_MAPPING, "confidence": dict.fromkeys(ALTERNATE_MAPPING, 0.9)}
+    generate.side_effect = [TimeoutError(), SimpleNamespace(text=json.dumps(answer))]
+
+    assert ai.map_columns(alternate, "billing") == answer
+    assert client.call_args.kwargs["api_key"] == "local-test-key"
+    assert generate.call_args.kwargs["model"] == "gemini-3.5-flash"
+
+
+def test_findings_send_only_aggregates_and_explain_every_cause(client: MagicMock) -> None:
+    results = pd.DataFrame(
+        [
+            {"awb": "SENSITIVE-1", "sku": "A", "category": "DUPLICATE", "bucket": "RECOVERABLE", "loss_rs": 40.0},
+            {"awb": "SENSITIVE-2", "sku": "B", "category": "OVERSIZED_BOX", "bucket": "PREVENTABLE", "loss_rs": 80.0},
+        ]
+    )
+    summary = summarise_findings(results)
+    summary["raw_rows"] = results.to_dict("records")
+    generate = client.return_value.__enter__.return_value.models.generate_content
+    duplicate = {
+        "cause": "DUPLICATE", "explanation": "A billing line was repeated.",
+        "likely_reason": "The AWB was reused.", "recommended_fix": "Request a credit.",
+    }
+    oversized_box = {
+        "cause": "OVERSIZED_BOX", "explanation": "Large packaging increased the charge.",
+        "likely_reason": "Box sizes vary.", "recommended_fix": "Standardise packaging.",
+    }
+    answer = {"findings": [duplicate, oversized_box]}
+    generate.return_value = SimpleNamespace(text=json.dumps(answer))
+
+    assert ai.explain_findings(summary) == answer
+    request = generate.call_args.kwargs
+    payload = json.loads(request["contents"])
+    assert set(payload) == {"by_cause", "top_offending_skus"}
+    assert payload["by_cause"]["DUPLICATE"] == {"flagged_count": 1, "loss_rs": 40.0}
+    assert "SENSITIVE" not in request["contents"]
+    assert "never calculate or invent figures" in request["config"].system_instruction
+
+    (next(ai.CACHE_DIR.glob("*.json"))).write_text("bad cached JSON", encoding="utf-8")
+    generate.return_value = SimpleNamespace(text=json.dumps({"findings": [duplicate]}))
+    fallback = ai.explain_findings(summary)["findings"]
+    assert {item["cause"] for item in fallback} == {"DUPLICATE", "OVERSIZED_BOX"}
+    assert fallback[0]["explanation"] != duplicate["explanation"]
+
+
+def test_dispute_online_inserts_values_locally_and_reuses_template(client: MagicMock) -> None:
+    generate = client.return_value.__enter__.return_value.models.generate_content
+    generate.return_value = SimpleNamespace(text=json.dumps({
+        "template": "Dear Billing Team,\n\nPlease review these charges.\n\n[[SHIPMENTS]]\n\n"
+                    "Please refund [[TOTAL_REFUND]].\n\nSincerely,\nThe Seller",
+    }))
+    letter = ai.dispute_letter(CLAIM)["letter"]
+    assert "Dear Billing Team" in letter
+    assert "AWB AWB00112233" in letter
+    assert "Expected 0.5 kg, Rs. 40.00" in letter
+    assert "Charged 1.5 kg, Rs. 120.00" in letter
+    assert "Please refund Rs. 80.00." in letter
+    assert set(json.loads(generate.call_args.kwargs["contents"]).values()) == {
+        "[[SHIPMENTS]]", "[[TOTAL_REFUND]]",
+    }
+    assert "Rs. 12,34,567.89" in ai.dispute_letter({**CLAIM, "total_refund_rs": 1234567.89})["letter"]
+    generate.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "Please refund [[TOTAL_REFUND]].",
+        "Please refund Rs. 900 for [[SHIPMENTS]] totalling [[TOTAL_REFUND]].",
+        "Please refund fifty rupees for [[SHIPMENTS]] totalling [[TOTAL_REFUND]].",
+    ],
+)
+def test_dispute_invalid_template_uses_fixed_letter(client: MagicMock, template: str) -> None:
+    generate = client.return_value.__enter__.return_value.models.generate_content
+    generate.return_value = SimpleNamespace(text=json.dumps({"template": template}))
+    letter = ai.dispute_letter(CLAIM)["letter"]
+    assert "Dear Courier Billing Team" in letter
+    assert "Please issue a credit of Rs. 80.00" in letter
+    assert "[[" not in letter

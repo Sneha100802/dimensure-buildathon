@@ -158,3 +158,14 @@ def summarise(results: pd.DataFrame) -> AuditSummary:
         "preventable_total_rs": round(float(totals.get("PREVENTABLE", 0.0)), 2),
         "top_offending_skus": top.to_dict("records"),
     }
+
+
+def summarise_findings(results: pd.DataFrame) -> dict[str, object]:
+    """Supply cause totals and top SKU aggregates to the findings explainer."""
+    flagged = results.loc[results["bucket"].ne("NONE")]
+    causes = flagged.groupby("category")["loss_rs"].agg(flagged_count="size", loss_rs="sum")
+    causes["loss_rs"] = causes["loss_rs"].round(2)
+    return {
+        "by_cause": causes.to_dict("index"),
+        "top_offending_skus": summarise(results)["top_offending_skus"],
+    }
