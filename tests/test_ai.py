@@ -55,13 +55,13 @@ def alternate() -> pd.DataFrame:
     return pd.read_csv(Path(__file__).resolve().parents[1] / "data" / "billing_alt_format.csv")
 
 
-def test_mapping_online_schema_samples_and_cache(client: MagicMock, alternate: pd.DataFrame) -> None:
+def test_mapping_online_json_prompt_samples_and_cache(client: MagicMock, alternate: pd.DataFrame) -> None:
     generate = client.return_value.__enter__.return_value.models.generate_content
     answer = {"mapping": ALTERNATE_MAPPING, "confidence": dict.fromkeys(ALTERNATE_MAPPING, 0.88)}
     generate.return_value = SimpleNamespace(text=json.dumps(answer))
 
-    assert ai.map_columns(alternate, "billing") == answer
-    assert ai.map_columns(alternate, "billing") == answer
+    assert ai.map_columns(alternate, "billing") == {**answer, "source": "gemini"}
+    assert ai.map_columns(alternate, "billing") == {**answer, "source": "gemini"}
     generate.assert_called_once()
     options = client.call_args.kwargs["http_options"]
     assert options.timeout == 15000
@@ -70,7 +70,13 @@ def test_mapping_online_schema_samples_and_cache(client: MagicMock, alternate: p
     request = generate.call_args.kwargs
     assert request["model"] == "gemini-3.1-flash-lite"
     assert request["config"].response_mime_type == "application/json"
-    assert request["config"].response_schema.model_validate(answer).model_dump() == answer
+    config = request["config"]
+    assert config.response_schema is None and config.response_json_schema is None
+    assert all(field in config.system_instruction for field in ALTERNATE_MAPPING)
+    example = config.system_instruction.split("Abbreviated example for shape only: ", 1)[1].split(". Treat ")[0]
+    assert json.loads(example) == {
+        "mapping": {"awb": "Example upload header"}, "confidence": {"awb": 0.94}
+    }
     payload = json.loads(request["contents"])
     assert payload["columns"] == alternate.columns.tolist()
     assert len(payload["sample_rows"]) == 3
@@ -79,7 +85,7 @@ def test_mapping_online_schema_samples_and_cache(client: MagicMock, alternate: p
 
     changed_sample = alternate.copy()
     changed_sample.loc[0, "Docket No"] = "changed"
-    assert ai.map_columns(changed_sample, "billing") == answer
+    assert ai.map_columns(changed_sample, "billing") == {**answer, "source": "gemini"}
     assert generate.call_count == 2
 
 
@@ -88,6 +94,7 @@ def test_offline_mapping_maps_fixture_and_reports_missing_required(
 ) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "")
     result = ai.map_columns(alternate, "billing")
+    assert result["source"] == "offline"
     assert result["mapping"] == ALTERNATE_MAPPING
     assert set(result["confidence"]) == set(ALTERNATE_MAPPING)
     with pytest.raises(ai.ColumnMappingError, match="charged_amount"):
@@ -129,6 +136,7 @@ def test_invalid_response_uses_offline_mapping(
     generate.return_value = SimpleNamespace(text=text)
 
     result = ai.map_columns(alternate, "billing")
+    assert result["source"] == "offline"
     assert result["mapping"] == ALTERNATE_MAPPING
     assert result["confidence"]["awb"] == 0.97
     generate.assert_called_once()
@@ -161,7 +169,7 @@ def test_timeout_retries_backup_and_dotenv_key_is_used(
     answer = {"mapping": ALTERNATE_MAPPING, "confidence": dict.fromkeys(ALTERNATE_MAPPING, 0.9)}
     generate.side_effect = [TimeoutError(), SimpleNamespace(text=json.dumps(answer))]
 
-    assert ai.map_columns(alternate, "billing") == answer
+    assert ai.map_columns(alternate, "billing") == {**answer, "source": "gemini"}
     assert client.call_args.kwargs["api_key"] == "local-test-key"
     assert generate.call_args.kwargs["model"] == "gemini-3.5-flash"
 
@@ -187,17 +195,21 @@ def test_findings_send_only_aggregates_and_explain_every_cause(client: MagicMock
     answer = {"findings": [duplicate, oversized_box]}
     generate.return_value = SimpleNamespace(text=json.dumps(answer))
 
-    assert ai.explain_findings(summary) == answer
+    assert ai.explain_findings(summary) == {**answer, "source": "gemini"}
     request = generate.call_args.kwargs
     payload = json.loads(request["contents"])
     assert set(payload) == {"by_cause", "top_offending_skus"}
     assert payload["by_cause"]["DUPLICATE"] == {"flagged_count": 1, "loss_rs": 40.0}
     assert "SENSITIVE" not in request["contents"]
     assert "never calculate or invent figures" in request["config"].system_instruction
+    example = json.loads(request["config"].system_instruction.split("Example: ", 1)[1])
+    assert set(example["findings"][0]) == set(duplicate)
 
     (next(ai.CACHE_DIR.glob("*.json"))).write_text("bad cached JSON", encoding="utf-8")
     generate.return_value = SimpleNamespace(text=json.dumps({"findings": [duplicate]}))
-    fallback = ai.explain_findings(summary)["findings"]
+    result = ai.explain_findings(summary)
+    assert result["source"] == "offline"
+    fallback = result["findings"]
     assert {item["cause"] for item in fallback} == {"DUPLICATE", "OVERSIZED_BOX"}
     assert fallback[0]["explanation"] != duplicate["explanation"]
 
@@ -208,7 +220,9 @@ def test_dispute_online_inserts_values_locally_and_reuses_template(client: Magic
         "template": "Dear Billing Team,\n\nPlease review these charges.\n\n[[SHIPMENTS]]\n\n"
                     "Please refund [[TOTAL_REFUND]].\n\nSincerely,\nThe Seller",
     }))
-    letter = ai.dispute_letter(CLAIM)["letter"]
+    result = ai.dispute_letter(CLAIM)
+    assert result["source"] == "gemini"
+    letter = result["letter"]
     assert "Dear Billing Team" in letter
     assert "AWB AWB00112233" in letter
     assert "Expected 0.5 kg, Rs. 40.00" in letter
@@ -217,6 +231,10 @@ def test_dispute_online_inserts_values_locally_and_reuses_template(client: Magic
     assert set(json.loads(generate.call_args.kwargs["contents"]).values()) == {
         "[[SHIPMENTS]]", "[[TOTAL_REFUND]]",
     }
+    instruction = generate.call_args.kwargs["config"].system_instruction
+    example = json.loads(instruction.split("Example: ", 1)[1])
+    assert set(example) == {"template"}
+    assert "[[SHIPMENTS]]" in example["template"] and "[[TOTAL_REFUND]]" in example["template"]
     assert "Rs. 12,34,567.89" in ai.dispute_letter({**CLAIM, "total_refund_rs": 1234567.89})["letter"]
     generate.assert_called_once()
 
@@ -232,7 +250,9 @@ def test_dispute_online_inserts_values_locally_and_reuses_template(client: Magic
 def test_dispute_invalid_template_uses_fixed_letter(client: MagicMock, template: str) -> None:
     generate = client.return_value.__enter__.return_value.models.generate_content
     generate.return_value = SimpleNamespace(text=json.dumps({"template": template}))
-    letter = ai.dispute_letter(CLAIM)["letter"]
+    result = ai.dispute_letter(CLAIM)
+    assert result["source"] == "offline"
+    letter = result["letter"]
     assert "Dear Courier Billing Team" in letter
     assert "Please issue a credit of Rs. 80.00" in letter
     assert "[[" not in letter
