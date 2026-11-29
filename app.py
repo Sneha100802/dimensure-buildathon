@@ -1,9 +1,11 @@
 """Streamlit workspace for auditing courier bills and preparing disputes."""
 
 from dataclasses import asdict
+import csv
 from functools import partial
 from hashlib import sha256
 from html import escape
+from io import StringIO
 import logging
 from math import isfinite
 from pathlib import Path
@@ -62,6 +64,10 @@ ORANGE = "#F59E0B"
 RED = "#E11D48"
 FONT = "Segoe UI, system-ui, sans-serif"
 SCHEMAS = {"catalogue": STANDARD_CATALOGUE_SCHEMA, "billing": STANDARD_BILLING_SCHEMA}
+TEMPLATE_EXAMPLES = {
+    "catalogue": ("SKU-001", "Example product", "20", "15", "10", "0.5"),
+    "billing": ("AWB-001", "ORDER-001", "SKU-001", "2026-01-01", "1", "80", "20", "15", "10"),
+}
 BUCKETS = {"RECOVERABLE": "Recoverable", "PREVENTABLE": "Preventable", "NONE": "None"}
 CAUSES = {
     "CARRIER_ERROR": "Carrier billing error",
@@ -361,6 +367,15 @@ def activate_uploads(kind: str) -> None:
     reset_mapping_review(kind)
 
 
+def template_csv(kind: str) -> bytes:
+    """Build a small example file using the standard input headers."""
+    output = StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(SCHEMAS[kind])
+    writer.writerow(TEMPLATE_EXAMPLES[kind])
+    return output.getvalue().encode("utf-8")
+
+
 def receive_files() -> dict[str, tuple[str, bytes]]:
     """Render the hero and return the selected file payloads."""
     with st.container(key="hero"):
@@ -381,6 +396,29 @@ def receive_files() -> dict[str, tuple[str, bytes]]:
                       args=("billing_alt_format.csv",), key="load_sample")
             st.button("Load second sample", on_click=activate_sample,
                       args=("billing_alt_format_2.csv",), key="load_second_sample")
+    st.subheader("How it works")
+    for column, (title, detail) in zip(st.columns(3), (
+        ("1. Upload files", "Add your catalogue and courier bill."),
+        ("2. Confirm column mapping", "Check the suggested column matches."),
+        ("3. Review savings and claim", "See losses and prepare a dispute."),
+    ), strict=True):
+        with column:
+            st.markdown(f"**{title}**")
+            st.caption(detail)
+    with st.expander("What files do I need?"):
+        st.markdown(
+            "**Product catalogue:** one row per SKU, with `sku`, `name`, length, width and height "
+            "in cm (`length_cm`, `width_cm`, `height_cm`), and actual weight in kg (`weight_kg`).\n\n"
+            "**Courier bill:** `awb`, `order_id`, `sku`, `date`, charged weight in kg "
+            "(`charged_weight_kg`), charged amount in Rs. (`charged_amount`), and carrier "
+            "length, width and height in cm (`carrier_length_cm`, `carrier_width_cm`, "
+            "`carrier_height_cm`).\n\n"
+            "Catalogue: CSV or XLSX. Courier bill: CSV, XLSX, text PDF, or a JPG, JPEG or PNG photo. "
+            "Check every value extracted from a photo or scanned PDF before auditing.\n\n"
+            "**Privacy:** AI column mapping may receive column names and up to three sample rows. "
+            "AI explanations and dispute drafts receive audit summaries. Bill images are sent to "
+            "AI only when you upload an image or scanned PDF and choose to extract it."
+        )
     section("Upload your files", "Upload both files, or use the included sample audit.",
             step="STEP 01", anchor="upload")
     st.caption(f"UTF-8 comma-separated CSV or XLSX · Up to {MAX_UPLOAD_MB} MB and {MAX_ROWS:,} rows per file")
@@ -410,6 +448,17 @@ def receive_files() -> dict[str, tuple[str, bytes]]:
                 uploads[kind] = (path.suffix, path.read_bytes())
             elif upload is not None:
                 uploads[kind] = (Path(upload.name).suffix.lower(), upload.getvalue())
+    if len(uploads) < len(SCHEMAS):
+        st.caption("Need a starting point? Download an example CSV, replace its example row, then upload it above.")
+        with st.container(horizontal=True):
+            for kind in SCHEMAS:
+                st.download_button(
+                    f"Download {kind} template CSV", template_csv(kind),
+                    file_name=f"dimensure-{kind}-template.csv", mime="text/csv", key=f"template_{kind}",
+                )
+    if not uploads and not st.session_state.get("new_user_hint_shown", False):
+        st.info("New here? Load the sample data to see a full audit. Use the button above to get started.")
+        st.session_state.new_user_hint_shown = True
     return uploads
 
 
@@ -435,10 +484,10 @@ def review_billing_document(content: bytes, suffix: str, file_hash: str) -> pd.D
             bill = read_billing_document(file_hash, suffix, content)
     except UploadError as error:
         st.session_state.pop("document_requested", None)
-        st.warning(str(error))
+        st.warning(f"Could not extract the bill. {error} Try a clearer image or upload a CSV/XLSX bill.")
         return None
 
-    st.warning("Extracted from an image or PDF. Check the numbers before auditing")
+    st.warning("Check the numbers extracted below, correct any mistakes, then confirm the data to continue.")
     initial_flags = extraction_flags(bill.frame, bill.confidence)
     marker = "Initial review"
     while marker in bill.frame.columns:
@@ -1152,7 +1201,9 @@ def main() -> None:
     if len(uploads) != len(SCHEMAS):
         section("Confirm column mapping", "Review the suggestions and use the dropdowns to override any match.",
                 step="STEP 02")
-        st.html('<div class="empty-panel">Add both files to see suggested column matches.</div>')
+        missing = ["product catalogue" if kind == "catalogue" else "courier bill"
+                   for kind in SCHEMAS if kind not in uploads]
+        st.info(f"Upload your {' and '.join(missing)} above, or load the sample data, to review column matches.")
         return
     billing_suffix, billing_content = uploads["billing"]
     is_extracted = billing_suffix in DOCUMENT_TYPES
@@ -1171,7 +1222,7 @@ def main() -> None:
             frame = extracted_billing if kind == "billing" and extracted_billing is not None else read_input(content, suffix)
         except UploadError as error:
             logger.warning("Rejected %s upload (%d bytes): %s", kind, len(content), error)
-            st.error(f"Could not read the {kind} file. {error}")
+            st.error(f"Could not read the {kind} file. {error} Fix it and upload the file again, or use the template above.")
             return
         required = len(billing_mapping_fields(combined=True)) if kind == "billing" else len(SCHEMAS[kind])
         if len(frame.columns) < required:
