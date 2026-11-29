@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from .engine import DECLARED_DIMENSIONS
 from .formatting import DUPLICATE_CHARGE_NOTE, format_dimensions, format_rupees, format_weight
+from .mapping_memory import load_mapping
 from .schema import (
     COMBINED_DIMENSIONS,
     COMBINED_DIMENSIONS_ALIASES,
@@ -227,6 +228,8 @@ def _request(
     instruction: str,
     schema: type[Response],
     validate: Callable[[Response], None],
+    *,
+    attachment: tuple[bytes, str] | None = None,
 ) -> Response | None:
     """Return a validated cached or remote result, or signal the offline path."""
     key = _api_key()
@@ -246,14 +249,15 @@ def _request(
         [GEMINI_MODELS, instruction, schema.model_json_schema(), contents], sort_keys=True
     )
     path = CACHE_DIR / f"{sha256(signature.encode('utf-8')).hexdigest()}.json"
-    try:
-        cached = schema.model_validate_json(path.read_text(encoding="utf-8"))
-        validate(cached)
-        return cached
-    except OSError:
-        pass
-    except ValueError:
-        logger.warning("Ignoring an invalid cached Gemini %s response", schema.__name__)
+    if attachment is None:
+        try:
+            cached = schema.model_validate_json(path.read_text(encoding="utf-8"))
+            validate(cached)
+            return cached
+        except OSError:
+            pass
+        except ValueError:
+            logger.warning("Ignoring an invalid cached Gemini %s response", schema.__name__)
 
     try:
         options = types.HttpOptions(
@@ -263,13 +267,17 @@ def _request(
             system_instruction=instruction,
             response_mime_type="application/json",
         )
+        request_contents = contents if attachment is None else [
+            types.Part.from_bytes(data=attachment[0], mime_type=attachment[1]), types.Part.from_text(text=contents),
+        ]
         with genai.Client(api_key=key, vertexai=False, http_options=options) as client:
             for model in GEMINI_MODELS:
                 try:
-                    response = client.models.generate_content(model=model, contents=contents, config=config)
+                    response = client.models.generate_content(model=model, contents=request_contents, config=config)
                 except Exception as error:
                     status = getattr(error, "code", None)
-                    detail = _log_detail(getattr(error, "details", error), key)
+                    detail = (_log_detail(getattr(error, "details", error), key) if attachment is None
+                              else "Provider details omitted for a billing document")
                     logger.warning(
                         "Gemini %s request failed on %s (%s): %s",
                         schema.__name__, model, f"HTTP {status}" if status is not None else type(error).__name__,
@@ -293,11 +301,12 @@ def _request(
                     logger.warning("Gemini %s response rejected on %s: %s", schema.__name__, model,
                                    _log_detail(error, key))
                     return None
-                _save_response(path, parsed)
+                if attachment is None:
+                    _save_response(path, parsed)
                 return parsed
     except Exception as error:
         logger.warning("Gemini %s client failed (%s): %s", schema.__name__, type(error).__name__,
-                       _log_detail(error, key))
+                       _log_detail(error, key) if attachment is None else "Billing document request")
         return None
     return None
 
@@ -305,6 +314,17 @@ def _request(
 def _normalise_header(name: str) -> str:
     """Ignore case and separators when matching upload headers."""
     return re.sub(r"[^a-z0-9]", "", name.casefold().replace("×", "x"))
+
+
+def known_headers(columns: list[str], fields: tuple[str, ...]) -> dict[str, str]:
+    """Identify unambiguous standard headers and exact aliases for preliminary checks."""
+    result = {}
+    for field in fields:
+        aliases = {_normalise_header(name) for name in (field, *SYNONYMS[field])}
+        matches = [column for column in columns if _normalise_header(column) in aliases]
+        if len(matches) == 1:
+            result[field] = matches[0]
+    return result
 
 
 def _fallback_mapping(fields: tuple[str, ...], columns: list[str]) -> dict[str, dict]:
@@ -356,7 +376,11 @@ def map_columns(
         combined = suggest_combined_dimensions(columns) if combined_dimensions is None else combined_dimensions
         fields = billing_mapping_fields(combined)
     else:
+        combined = False
         fields = tuple(name for name, field in SCHEMAS[kind].items() if field.required)
+    remembered = load_mapping(columns, kind, combined)
+    if remembered is not None:
+        return {"mapping": remembered, "confidence": {}, "source": "remembered"}
     title = kind.title()
     mapping = create_model(f"{title}Mapping", __base__=_StrictModel, **{name: (str, ...) for name in fields})
     confidence = create_model(

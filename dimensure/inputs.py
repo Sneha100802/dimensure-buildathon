@@ -70,7 +70,9 @@ def _xlsx_records(content: bytes) -> Iterator[tuple[int, list[str]]]:
         raise UploadError("Could not open this XLSX workbook. Save a fresh XLSX copy and try again.") from error
 
 
-def _read_records(records: Iterable[tuple[int, list[str]]], *, spreadsheet: bool) -> pd.DataFrame:
+def _read_records(
+    records: Iterable[tuple[int, list[str]]], *, spreadsheet: bool, allow_empty_rows: bool = False,
+) -> pd.DataFrame:
     """Validate the header and row shapes before constructing a DataFrame."""
     records = iter(records)
     first = next(((line, row) for line, row in records if any(cell.strip() for cell in row)), None)
@@ -102,23 +104,23 @@ def _read_records(records: Iterable[tuple[int, list[str]]], *, spreadsheet: bool
             raise UploadError(f"The file exceeds {MAX_ROWS:,} data rows. Split it into smaller files.")
         rows.append(row)
         line_numbers.append(line)
-    if not rows:
+    if not rows and not allow_empty_rows:
         raise UploadError("The file has a header but no data rows.")
     return pd.DataFrame(rows, columns=headers, index=line_numbers, dtype="string")
 
 
-def read_upload(content: bytes, suffix: str) -> pd.DataFrame:
+def read_upload(content: bytes, suffix: str, *, allow_empty_rows: bool = False) -> pd.DataFrame:
     """Load a supported upload, preserving text identifiers and source row numbers."""
     if len(content) > MAX_UPLOAD_MB * 1024**2:
         raise UploadError(f"The file exceeds {MAX_UPLOAD_MB} MB. Split it into smaller files.")
     if not content:
         raise UploadError("The file is empty. Include a header and at least one data row.")
     if suffix.lower() == ".csv":
-        return _read_records(_csv_records(content), spreadsheet=False)
+        return _read_records(_csv_records(content), spreadsheet=False, allow_empty_rows=allow_empty_rows)
     if suffix.lower() == ".xlsx":
         records = _xlsx_records(content)
         try:
-            return _read_records(records, spreadsheet=True)
+            return _read_records(records, spreadsheet=True, allow_empty_rows=allow_empty_rows)
         finally:
             records.close()
     raise UploadError("Upload a comma-separated CSV or an XLSX workbook.")

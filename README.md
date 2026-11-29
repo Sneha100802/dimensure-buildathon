@@ -1,5 +1,7 @@
 # DimenSure
 
+[![tests](https://github.com/Sneha100802/dimensure-buildathon/actions/workflows/tests.yml/badge.svg)](https://github.com/Sneha100802/dimensure-buildathon/actions/workflows/tests.yml)
+
 Online sellers can lose money when couriers repeat charges, bill the wrong weight slab, or charge for excess packaging volume. DimenSure audits a product catalogue against a carrier bill and shows which charges you can investigate and which packaging or catalogue changes may prevent future losses.
 
 ## How it works

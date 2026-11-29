@@ -78,6 +78,19 @@ def split_weight_units(values: pd.Series, header: str) -> tuple[pd.Series, pd.Se
     return values.str.replace(rf"(?i)\s*(?:{units})$", "", regex=True).str.strip(), grams
 
 
+def normalize_number_text(values: pd.Series, field: str, header: str) -> tuple[pd.Series, pd.Series | None]:
+    """Strip known units and Indian or Western digit grouping before numeric validation."""
+    values = values.astype("string").str.strip()
+    grams = None
+    if field.endswith("_kg"):
+        values, grams = split_weight_units(values, header)
+    else:
+        pattern = r"(?i)^(?:rs\.?|inr|₹)\s*" if field == "charged_amount" else r"(?i)\s*cm$"
+        values = values.str.replace(pattern, "", regex=True).str.strip()
+    grouped = r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3})(?:\.\d+)?"
+    return values.mask(values.str.fullmatch(grouped).fillna(False), values.str.replace(",", "")), grams
+
+
 def _affected_rows(index: pd.Index, mask: pd.Series) -> str:
     """Keep diagnostics readable even if a whole uploaded column is invalid."""
     rows = index[mask]

@@ -6,12 +6,28 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from dimensure.classify import classify_shipments, summarise, summarise_findings
+from dimensure.classify import classify_shipments, sku_main_causes, summarise, summarise_findings
 from dimensure.config import RateCard, load_rate_card
 from dimensure.engine import add_expected_charges, expected_weight_and_cost
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_sku_main_cause_uses_total_loss_and_counts_other_causes() -> None:
+    results = pd.DataFrame([
+        ("A", "OVERSIZED_BOX", "PREVENTABLE", 40),
+        ("A", "OVERSIZED_BOX", "PREVENTABLE", 40),
+        ("A", "CARRIER_ERROR", "RECOVERABLE", 60),
+        ("A", "DUPLICATE", "RECOVERABLE", 10),
+        ("A", "OK", "NONE", 0),
+        ("B", "CATALOGUE_WRONG", "PREVENTABLE", 10),
+        ("C", "DUPLICATE", "RECOVERABLE", 10),
+        ("C", "CARRIER_ERROR", "RECOVERABLE", 10),
+    ], columns=["sku", "category", "bucket", "loss_rs"])
+    assert sku_main_causes(results, ["A", "B", "C", "missing"]) == {
+        "A": ("OVERSIZED_BOX", 2), "B": ("CATALOGUE_WRONG", 0), "C": ("CARRIER_ERROR", 1),
+    }
 
 
 @pytest.fixture

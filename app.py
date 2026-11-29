@@ -1,5 +1,6 @@
 """Streamlit workspace for auditing courier bills and preparing disputes."""
 
+from dataclasses import asdict
 from functools import partial
 from hashlib import sha256
 from html import escape
@@ -12,11 +13,17 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from dimensure.ai import ColumnMappingError, dispute_letter, explain_findings, map_columns
+from dimensure.boxes import BoxRecommendation, load_box_catalogue, recommend_boxes
+from dimensure.claim_tracker import COLUMNS as CLAIM_COLUMNS
+from dimensure.claim_tracker import STATUSES as CLAIM_STATUSES
+from dimensure.claim_tracker import export_claims_csv, load_claims_csv, recovered_total, validate_claims
 from dimensure.classify import (
     AuditSummary,
     CauseFinding,
     FindingsSummary,
     classify_shipments,
+    monthly_loss_totals,
+    sku_main_causes,
     summarise,
     summarise_findings,
 )
@@ -29,18 +36,21 @@ from dimensure.dispute import (
     summarise_recoverable_rows,
 )
 from dimensure.engine import CARRIER_DIMENSIONS, DECLARED_DIMENSIONS
+from dimensure.extract import DOCUMENT_TYPES, MAX_DOCUMENT_MB, MAX_PDF_PAGES, ExtractedBill, extract_billing, extraction_flags
 from dimensure.formatting import describe_divisor, format_dimensions, format_rupees, format_weight
 from dimensure.inputs import MAX_ROWS, MAX_UPLOAD_MB, UploadError, read_upload
+from dimensure.mapping_memory import save_mapping
 from dimensure.schema import (
     COMBINED_DIMENSIONS,
     STANDARD_BILLING_SCHEMA,
     STANDARD_CATALOGUE_SCHEMA,
     billing_mapping_fields,
     expand_billing_dimensions,
-    split_weight_units,
+    normalize_number_text,
     suggest_combined_dimensions,
     validate_dataframe,
 )
+from dimensure.simulator import LossEstimate, billing_period, simulate_savings
 
 
 ROOT = Path(__file__).resolve().parent
@@ -218,6 +228,12 @@ def read_input(content: bytes, suffix: str) -> pd.DataFrame:
 
 
 @st.cache_data(show_spinner=False, scope="session", max_entries=4)
+def read_billing_document(file_hash: str, suffix: str, _content: bytes) -> ExtractedBill:
+    """Cache successful extractions by file hash within the current browser session."""
+    return extract_billing(_content, suffix)
+
+
+@st.cache_data(show_spinner=False, scope="session", max_entries=4)
 def clean_input(
     frame: pd.DataFrame, mapping: dict[str, str], kind: str, *, fingerprint: str = ""
 ) -> tuple[list[str], pd.DataFrame]:
@@ -237,21 +253,12 @@ def clean_input(
         if errors:
             return errors, pd.DataFrame(index=frame.index)
         data = pd.concat([data, dimensions], axis=1)
-    rules = {
-        "_cm": r"(?i)\s*cm$",
-        "charged_amount": r"(?i)^(?:rs\.?|inr|₹)\s*",
-    }
-    grouped_number = r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3})(?:\.\d+)?"
     gram_weights = {}
     for field, spec in schema.items():
         if spec.dtype == "number" and field in data:
-            values = data[field].astype("string").str.strip()
-            if field.endswith("_kg"):
-                values, gram_weights[field] = split_weight_units(values, selected[field])
-            else:
-                pattern = rules["charged_amount"] if field == "charged_amount" else rules[field[-3:]]
-                values = values.str.replace(pattern, "", regex=True).str.strip()
-            data[field] = values.mask(values.str.fullmatch(grouped_number).fillna(False), values.str.replace(",", ""))
+            data[field], grams = normalize_number_text(data[field], field, selected.get(field, field))
+            if grams is not None:
+                gram_weights[field] = grams
     problems, cleaned = validate_dataframe(data, schema)
     for field, grams in gram_weights.items():
         cleaned[field] = cleaned[field].where(~grams, cleaned[field] / 1000)
@@ -275,7 +282,9 @@ def audit_shipments(
 
 
 def source_badge(source: str) -> str:
-    """Render the provenance supplied by the AI functions."""
+    """Render the provenance of a mapping or AI response."""
+    if source == "remembered":
+        return '<span class="source">Remembered mapping</span>'
     if source == "gemini":
         return '<span class="source gemini">AI-assisted (Gemini)</span>'
     return '<span class="source">Offline mode</span>'
@@ -325,15 +334,31 @@ def sidebar_rates(defaults: RateCard, presets: dict[str, RateCard]) -> RateCard:
     return RateCard(divisor, slab, rate, defaults.currency)
 
 
+def reset_mapping_review(kind: str | None = None) -> None:
+    """Refresh the form when a file is selected, even if its bytes match a prior upload."""
+    st.session_state.mapping_revision = st.session_state.get("mapping_revision", 0) + 1
+    proposals = st.session_state.get("proposals", {})
+    st.session_state.proposals = {key: value for key, value in proposals.items() if kind is not None and key != kind}
+
+
 def activate_sample(billing_filename: str) -> None:
     """Switch to the complete synthetic pair and reset any previous uploads."""
     st.session_state.sample_billing_filename = billing_filename
     st.session_state.upload_version = st.session_state.get("upload_version", 0) + 1
+    st.session_state.pop("document_approval", None)
+    st.session_state.pop("document_requested", None)
+    st.session_state.pop("document_review_draft", None)
+    reset_mapping_review()
 
 
-def activate_uploads() -> None:
+def activate_uploads(kind: str) -> None:
     """Keep user uploads separate from the sample files."""
     st.session_state.sample_billing_filename = None
+    if kind == "billing":
+        st.session_state.pop("document_approval", None)
+        st.session_state.pop("document_requested", None)
+        st.session_state.pop("document_review_draft", None)
+    reset_mapping_review(kind)
 
 
 def receive_files() -> dict[str, tuple[str, bytes]]:
@@ -371,9 +396,13 @@ def receive_files() -> dict[str, tuple[str, bytes]]:
                 f'<div class="upload-head"><span class="upload-icon {kind}" aria-hidden="true">{letter}</span>'
                 f'<div><div class="panel-head">{title}</div><p class="panel-copy">{description}</p></div></div>'
             )
+            extensions = ["csv", "xlsx"]
+            if kind == "billing":
+                extensions.extend(suffix[1:] for suffix in DOCUMENT_TYPES)
+                st.caption(f"PDF, JPG, JPEG and PNG · Up to {MAX_DOCUMENT_MB} MB per file and {MAX_PDF_PAGES} PDF pages")
             upload = st.file_uploader(
-                title, type=["csv", "xlsx"], label_visibility="collapsed",
-                key=f"file_{kind}_{st.session_state.get('upload_version', 0)}", on_change=activate_uploads,
+                title, type=extensions, label_visibility="collapsed",
+                key=f"file_{kind}_{st.session_state.get('upload_version', 0)}", on_change=activate_uploads, args=(kind,),
             )
             if sample_billing and filename is not None:
                 st.caption(f"Sample loaded · {filename}")
@@ -382,6 +411,56 @@ def receive_files() -> dict[str, tuple[str, bytes]]:
             elif upload is not None:
                 uploads[kind] = (Path(upload.name).suffix.lower(), upload.getvalue())
     return uploads
+
+
+def review_billing_document(content: bytes, suffix: str, file_hash: str) -> pd.DataFrame | None:
+    """Gate column mapping on explicit review and confirmation of printed values."""
+    token = f"{suffix}:{file_hash}"
+    approved_token, approved = st.session_state.get("document_approval", (None, None))
+    if approved_token == token:
+        if not st.button("Review extracted data again", key="review_billing_document"):
+            return approved
+        st.session_state.document_review_draft = approved
+        st.session_state.pop("document_approval", None)
+        reset_mapping_review("billing")
+
+    st.caption("Privacy: Billing images and scanned PDFs are sent to the Gemini API for transcription. "
+               "Selectable PDF tables are read locally. Gemini column mapping may use up to three sample rows after review.")
+    if st.button("Extract billing data", key="extract_billing_document", type="primary"):
+        st.session_state.document_requested = token
+    if st.session_state.get("document_requested") != token:
+        return None
+    try:
+        with st.spinner("Extracting billing rows…"):
+            bill = read_billing_document(file_hash, suffix, content)
+    except UploadError as error:
+        st.session_state.pop("document_requested", None)
+        st.warning(str(error))
+        return None
+
+    st.warning("Extracted from an image or PDF. Check the numbers before auditing")
+    initial_flags = extraction_flags(bill.frame, bill.confidence)
+    marker = "Initial review"
+    while marker in bill.frame.columns:
+        marker += " flag"
+    grid = st.session_state.get("document_review_draft", bill.frame).copy()
+    grid.insert(0, marker, [" · ".join(label for label, flagged in row.items() if flagged)
+                             for _, row in initial_flags.iterrows()])
+    edited = st.data_editor(
+        grid.style.map(lambda value: "background-color: #FEF3C7; color: #78350F" if value else "", subset=[marker]),
+        key=f"extracted_{file_hash}_{st.session_state.get('mapping_revision', 0)}", hide_index=False, disabled=[marker],
+        alt="Editable extracted billing data with flagged rows",
+    )
+    table = edited.drop(columns=marker)
+    checks = extraction_flags(table, bill.confidence).drop(columns="Low confidence", errors="ignore")
+    invalid = checks.any(axis=1)
+    if invalid.any():
+        positions = ", ".join(str(index) for index in invalid[invalid].index[:8])
+        st.caption(f"Fix invalid billing values in the flagged rows before confirming. Rows to fix: {positions}.")
+    if not st.button("Confirm extracted data", key="confirm_extracted_billing", disabled=bool(invalid.any())):
+        return None
+    st.session_state.document_approval = (token, table)
+    return table
 
 
 def mapping_proposals(
@@ -419,17 +498,18 @@ def mapping_editor(
     if proposal.get("needs_review"):
         st.caption("Some headers could not be matched. Choose the source columns below.")
     fields = billing_mapping_fields(combined) if kind == "billing" else tuple(SCHEMAS[kind])
+    default_confidence = "Confirmed" if proposal["source"] == "remembered" else "Review"
     table = pd.DataFrame({
         "Field": list(fields),
         "Source column": pd.Series([proposal["mapping"].get(field) for field in fields], dtype="string"),
         "Suggested confidence": [
-            [f"{proposal['confidence'][field]:.0%}"] if field in proposal["confidence"] else ["Review"]
+            [f"{proposal['confidence'][field]:.0%}"] if field in proposal["confidence"] else [default_confidence]
             for field in fields
         ],
     })
     confidence_labels = sorted({row[0] for row in table["Suggested confidence"]})
     confidence_colors = [
-        "#F59E0B" if label == "Review" else "#14B8A6" if int(label[:-1]) >= 85 else "#F59E0B"
+        "#14B8A6" if label == "Confirmed" or (label.endswith("%") and int(label[:-1]) >= 85) else "#F59E0B"
         for label in confidence_labels
     ]
     return st.data_editor(
@@ -483,6 +563,11 @@ def confirm_mapping(frames: dict[str, pd.DataFrame], tokens: dict[str, str], bat
                 mappings[kind] = dict(zip(table["Field"], picks, strict=True))
         st.session_state.mapping_errors = (batch, errors)
         st.session_state.confirmed_mapping = (batch, mappings if not errors else None)
+        if not errors:
+            saved = [save_mapping(frames[kind].columns.tolist(), kind, mapping, combined)
+                     for kind, mapping in mappings.items()]
+            if not all(saved):
+                st.caption("This audit can continue. Mapping memory is unavailable.")
     errors_batch, errors = st.session_state.get("mapping_errors", (None, []))
     if errors_batch == batch and errors:
         for message in errors:
@@ -507,16 +592,16 @@ def metrics(summary: AuditSummary) -> None:
     st.html(f'<div class="metric-grid">{cards}</div>')
 
 
-def plot_style(fig: go.Figure) -> None:
+def plot_style(fig: go.Figure, *, alt: str | None = None) -> None:
     """Apply the dashboard typography and chart canvas treatment."""
     fig.update_layout(
         height=255, margin=dict(l=0, r=12, t=10, b=30), paper_bgcolor="#FFFFFF", plot_bgcolor="#FFFFFF",
         font=dict(family=FONT, color=NAVY, size=12), dragmode=False,
     )
-    st.plotly_chart(fig, theme=None, config={"displayModeBar": False}, width="stretch")
+    st.plotly_chart(fig, theme=None, config={"displayModeBar": False}, width="stretch", alt=alt)
 
 
-def audit_charts(summary: AuditSummary, grouped: dict) -> None:
+def audit_charts(summary: AuditSummary, grouped: dict, results: pd.DataFrame) -> None:
     """Show the loss split, ranked causes, and the SKUs with highest total loss."""
     if not grouped or not summary["total_loss_rs"]:
         st.info("The audit found no positive losses to chart.")
@@ -560,9 +645,44 @@ def audit_charts(summary: AuditSummary, grouped: dict) -> None:
             top = pd.DataFrame(summary["top_offending_skus"]).rename(
                 columns={"sku": "SKU", "flagged_count": "Flagged shipments", "loss_rs": "Loss"}
             )
-            st.dataframe(top.style.format({"Loss": format_rupees}), hide_index=True, row_height=34)
+            causes_by_sku = sku_main_causes(results, top["SKU"].tolist())
+            top["Main cause"] = [
+                f"{CAUSES[cause]} +{other} more" if other else CAUSES[cause]
+                for sku in top["SKU"] for cause, other in [causes_by_sku[sku]]
+            ]
+            st.dataframe(top.style.format({"Loss": format_rupees}), hide_index=True, row_height=34,
+                         alt="Top offending SKUs with their main loss causes")
         else:
             st.caption("No SKUs have flagged losses in this audit.")
+
+
+def monthly_trend(results: pd.DataFrame) -> None:
+    """Show the observed monthly losses for billing files covering multiple months."""
+    monthly = monthly_loss_totals(results)
+    if len(monthly) < 2:
+        return
+    section("Monthly trend")
+    table = monthly.rename(columns={
+        "month": "Month", "recoverable_rs": "Recoverable", "preventable_rs": "Preventable",
+        "total_loss_rs": "Total loss",
+    })
+    table["Month"] = table["Month"].dt.strftime("%b %Y")
+    chart = go.Figure()
+    for bucket, color in (("Recoverable", TEAL), ("Preventable", ORANGE)):
+        amounts = table[bucket].tolist()
+        chart.add_bar(
+            name=bucket, x=table["Month"].tolist(), y=amounts, marker_color=color,
+            customdata=[format_rupees(value) for value in amounts],
+            hovertemplate="%{x}<br>%{customdata}",
+        )
+    chart.update_layout(barmode="stack", legend=dict(orientation="h", y=1.05), hovermode="x unified")
+    chart.update_xaxes(type="category", automargin=True)
+    chart.update_yaxes(title="Loss (Rs.)", tickformat=",.0f", rangemode="tozero", automargin=True)
+    plot_style(chart, alt="Monthly recoverable and preventable loss")
+    st.dataframe(
+        table.style.format(dict.fromkeys(("Recoverable", "Preventable", "Total loss"), format_rupees)),
+        hide_index=True, row_height=34, alt="Monthly loss totals by bucket",
+    )
 
 
 def display_weight(value: float | None) -> str:
@@ -613,13 +733,18 @@ def _box_figure(
     return figure
 
 
-def shipment_boxes(row: pd.Series, catalogue_finding: dict[str, float | None] | None) -> None:
+def shipment_boxes(
+    row: pd.Series, catalogue_finding: dict[str, float | None] | None, recommendation: BoxRecommendation | None,
+) -> None:
     """Compare measured package dimensions with the appropriate reference for the row."""
     declared = tuple(row[axis] for axis in DECLARED_DIMENSIONS)
     billed = tuple(row[axis] for axis in CARRIER_DIMENSIONS)
     if row["category"] == "OVERSIZED_BOX":
-        target, label = declared, "Right-sized box"
-        caption = "The right-sized box uses the dimensions declared in the product catalogue."
+        if recommendation is None:
+            st.caption("No standard box recommendation is available for this shipment.")
+            return
+        target, label = recommendation.dimensions, "Right-sized box"
+        caption = "The right-sized box fits the declared product with the selected padding."
     elif row["category"] == "CATALOGUE_WRONG" and catalogue_finding is not None:
         target = tuple(catalogue_finding[axis] for axis in DECLARED_DIMENSIONS)
         label = "Catalogue update target"
@@ -635,7 +760,8 @@ def shipment_boxes(row: pd.Series, catalogue_finding: dict[str, float | None] | 
 
 
 def shipment_detail(
-    row: pd.Series, catalogue_finding: dict[str, float | None] | None, volumetric_divisor: float
+    row: pd.Series, catalogue_finding: dict[str, float | None] | None, volumetric_divisor: float,
+    recommendation: BoxRecommendation | None,
 ) -> None:
     """Explain how the selected billing row was classified."""
     evidence = row["evidence"]
@@ -677,13 +803,14 @@ def shipment_detail(
             lower = evidence["implied_divisor"]
             upper = evidence["implied_divisor_upper_exclusive"]
             st.caption(describe_divisor(lower, upper, volumetric_divisor))
-        shipment_boxes(row, catalogue_finding)
+        shipment_boxes(row, catalogue_finding, recommendation)
         with st.expander("View calculation evidence"):
             st.json(evidence, expanded=True)
 
 
 def shipment_findings(
-    results: pd.DataFrame, audit_id: str, grouped: dict[str, CauseFinding], volumetric_divisor: float
+    results: pd.DataFrame, audit_id: str, grouped: dict[str, CauseFinding], volumetric_divisor: float,
+    recommendations: dict[str, BoxRecommendation | None],
 ) -> None:
     """Render filters and use the selected billing row as the detail key."""
     section("Shipment findings", "Select a row to compare billed weight, expected weight and audit evidence.")
@@ -739,46 +866,114 @@ def shipment_findings(
              if sku["sku"] == row["sku"]),
             None,
         )
-        shipment_detail(row, catalogue_finding, volumetric_divisor)
+        shipment_detail(row, catalogue_finding, volumetric_divisor, recommendations.get(row["sku"]))
 
 
-def packaging_advice(grouped: dict[str, CauseFinding], period: pd.Series) -> None:
-    """Present one action and the observed loss exposure for each preventable SKU."""
+def packaging_advice(
+    grouped: dict[str, CauseFinding], recommendations: dict[str, BoxRecommendation | None],
+) -> None:
+    """Present standard-box estimates and catalogue cost exposure by SKU."""
     section("Packaging and catalogue advice")
     with st.container(key="packaging_advice"):
         rows = []
         for cause in ("OVERSIZED_BOX", "CATALOGUE_WRONG"):
             for sku in grouped.get(cause, {}).get("skus", []):
+                expected = None
                 if cause == "OVERSIZED_BOX":
-                    dimensions = format_dimensions(sku["declared_dimensions_cm"].values())
-                    action = f"Use a {dimensions} right-sized box."
+                    recommendation = recommendations.get(sku["sku"])
+                    if recommendation is None:
+                        action = ("No standard box fits with the selected padding."
+                                  if sku["sku"] in recommendations else "Standard box recommendations are unavailable.")
+                        saving, monthly = None, None
+                    else:
+                        dimensions = format_dimensions(recommendation.dimensions)
+                        action = f"Use the {dimensions} standard box."
+                        expected = recommendation.expected_charge_rs
+                        saving, monthly = recommendation.saving_per_parcel_rs, recommendation.monthly_saving_rs
                 else:
                     dimensions = format_dimensions(sku["carrier_dimensions_cm"].values())
                     action = f"Update catalogue dimensions to {dimensions}."
+                    saving, monthly = sku["average_loss_rs"], sku["loss_rs"]
                 rows.append({
                     "SKU": sku["sku"],
                     "Issue": CAUSES[cause],
                     "Recommended action": action,
-                    "Saving per parcel": sku["average_loss_rs"],
-                    "Estimated saving per month": sku["loss_rs"],
+                    "Expected box charge per parcel": expected,
+                    "Saving per parcel": saving,
+                    "Estimated saving per month": monthly,
                 })
         if not rows:
             st.info("No preventable packaging or catalogue issues were found.")
             return
         table = pd.DataFrame(rows).sort_values(["Estimated saving per month", "SKU"], ascending=[False, True])
+        money_columns = ("Expected box charge per parcel", "Saving per parcel", "Estimated saving per month")
         st.dataframe(
-            table.style.format({"Saving per parcel": format_rupees, "Estimated saving per month": format_rupees}),
+            table.style.format(dict.fromkeys(money_columns, format_rupees), na_rep="—"),
             hide_index=True, row_height=36,
             column_config={"Recommended action": st.column_config.TextColumn(width="large")},
+            alt="Box recommendations and catalogue actions with estimated charges and savings",
         )
-        dates = period.dropna()
-        period_label = f" ({dates.min():%d %b %Y} to {dates.max():%d %b %Y})" if not dates.empty else ""
-        st.caption(f"Monthly estimates use the observed loss in the uploaded billing period{period_label}. "
-                   "For catalogue issues, the figures show cost exposure. Realising savings requires "
+        if recommendations:
+            st.caption("Box sizes are illustrative examples. Estimated charges use the active rate card and catalogue "
+                       "weight. Box savings compare against recorded charges on oversized parcels and scale to 30 days.")
+            st.caption("The savings simulator uses the declared-size audit baseline.")
+        st.caption("Catalogue figures show cost exposure in the uploaded billing period. Realising savings requires "
                    "a packaging or billing change.")
 
 
-def show_explanations(aggregate: FindingsSummary, audit_id: str) -> list[dict]:
+def savings_table(estimates: dict[str, LossEstimate], label: str, *, alt: str) -> None:
+    """Show comparable money amounts in audited, monthly, and annual columns."""
+    columns = {"period_rs": "Audited period", "monthly_rs": "Estimated month", "annual_rs": "Estimated year"}
+    table = pd.DataFrame(
+        [asdict(estimate) for estimate in estimates.values()], index=pd.Index(list(estimates), name=label),
+    ).rename(columns=columns).reset_index()
+    st.dataframe(table.style.format(dict.fromkeys(columns.values(), format_rupees)),
+                 hide_index=True, alt=alt)
+
+
+def savings_simulator(grouped: dict[str, CauseFinding], dates: pd.Series) -> None:
+    """Show an unchanged baseline and let users choose which fixes to evaluate."""
+    st.subheader("Savings simulator")
+    period = billing_period(dates)
+    if period is None:
+        st.info("A dated billing period is needed to estimate savings.")
+        return
+    st.caption(
+        f"Audited period {period.start:%d %b %Y} to {period.end:%d %b %Y} · {period.days:,} "
+        f"{'day' if period.days == 1 else 'days'}. "
+        "These extrapolations use a 30-day month and 12 estimated months per year."
+    )
+    with st.container(horizontal=True):
+        claim = st.checkbox("Claim courier errors", value=True, key="savings_claim_courier_errors")
+        boxes = st.checkbox("Use right-sized boxes", value=True, key="savings_use_right_sized_boxes")
+        catalogue = st.checkbox("Fix catalogue dimensions", value=True, key="savings_fix_catalogue_dimensions")
+    simulation = simulate_savings(
+        grouped, period.days, claim_courier_errors=claim, use_right_sized_boxes=boxes,
+        fix_catalogue_dimensions=catalogue,
+    )
+    st.markdown("**Estimated losses if nothing changes**")
+    if simulation.by_cause:
+        savings_table(
+            {f"{CAUSES[cause]} (cost exposure)" if cause == "CATALOGUE_WRONG" else CAUSES[cause]: estimate
+             for cause, estimate in simulation.by_cause.items()},
+            "Cause", alt="Estimated losses by cause for the uploaded period, month and year",
+        )
+    else:
+        st.caption("The audit found no losses to extrapolate.")
+    st.markdown("**Impact of selected fixes**")
+    savings_table(
+        {"Reclaimable or avoidable": simulation.reclaimable_or_avoidable, "Exposure": simulation.exposure},
+        "Impact", alt="Potential savings and catalogue cost exposure from the selected fixes",
+    )
+    st.caption("Fixing catalogue dimensions corrects the mismatch. A lower courier charge requires "
+               "a packaging or product change.")
+    st.caption("Estimates based on the uploaded billing period and the illustrative rate card. "
+               "Real savings depend on the courier's acceptance of claims and on packaging changes.")
+
+
+def show_explanations(
+    aggregate: FindingsSummary, audit_id: str, recommendations: dict[str, BoxRecommendation | None],
+) -> list[dict]:
     """Render cause explanations and changes sellers can make to prevent losses."""
     if not aggregate["by_cause"]:
         section("Explanations & fixes")
@@ -806,7 +1001,67 @@ def show_explanations(aggregate: FindingsSummary, audit_id: str) -> list[dict]:
                     f'<p class="advice-text"><strong>Likely reason</strong> {escape(item["likely_reason"])}</p>'
                     f'<p class="advice-text"><strong>Recommended fix</strong> {escape(item["recommended_fix"])}</p>'
                 )
+                if cause == "OVERSIZED_BOX":
+                    for sku, recommendation in list(recommendations.items())[:4]:
+                        if recommendation is None:
+                            st.caption(f"{sku} · No standard box fits with the selected padding.")
+                            continue
+                        details = (
+                            f"{sku} · {format_dimensions(recommendation.dimensions)} standard box, "
+                            f"{format_rupees(recommendation.expected_charge_rs)} expected charge, "
+                            f"{format_rupees(recommendation.saving_per_parcel_rs)} saving per parcel"
+                        )
+                        if recommendation.monthly_saving_rs is not None:
+                            details += f", {format_rupees(recommendation.monthly_saving_rs)} estimated saving per month"
+                        st.caption(details + ".")
     return result["findings"]
+
+
+def claim_tracker() -> None:
+    """Edit dispute batches in this session and save or restore them as CSV."""
+    panel_heading("Claim tracker", "Record each dispute batch and the amount the courier has paid back.")
+    st.caption("Download the CSV to keep your changes. Restore a CSV to replace the current tracker.")
+    upload = st.file_uploader("Claim tracker CSV", type=["csv"], key="claim_tracker_upload", max_upload_size=MAX_UPLOAD_MB)
+    version = st.session_state.get("claim_tracker_version", 0)
+    if st.button("Restore tracker", key="restore_claim_tracker", disabled=upload is None) and upload is not None:
+        try:
+            restored = load_claims_csv(upload.getvalue())
+        except UploadError as error:
+            st.error(f"Could not restore the claim tracker. {error}")
+        else:
+            st.session_state.claim_tracker_draft = restored
+            version += 1
+            st.session_state.claim_tracker_version = version
+            st.success(f"Restored {len(restored):,} dispute batches.")
+
+    key = f"claim_tracker_editor_{version}"
+    if key not in st.session_state:
+        base = st.session_state.get("claim_tracker_draft")
+        if base is None:
+            base = validate_claims(pd.DataFrame(columns=list(CLAIM_COLUMNS)))
+        st.session_state.claim_tracker_base = base
+    edited = st.data_editor(
+        st.session_state.claim_tracker_base, key=key, num_rows="dynamic", hide_index=True,
+        alt="Editable dispute batches and refunds",
+        column_config={
+            "date": st.column_config.DateColumn("Date", format="YYYY-MM-DD", required=True),
+            "awb_count": st.column_config.NumberColumn("Number of AWBs", min_value=1, step=1, required=True),
+            "amount_claimed": st.column_config.NumberColumn("Amount claimed (Rs.)", min_value=0.0, step=0.01,
+                                                            format="%.2f", required=True),
+            "status": st.column_config.SelectboxColumn("Status", options=CLAIM_STATUSES, default="Draft", required=True),
+            "amount_refunded": st.column_config.NumberColumn("Amount refunded (Rs.)", min_value=0.0, step=0.01,
+                                                             format="%.2f", default=0.0),
+        },
+    )
+    st.session_state.claim_tracker_draft = edited
+    try:
+        claims = validate_claims(edited)
+    except UploadError as error:
+        st.warning(f"Complete the batch details to see the total and download the tracker. {error}")
+        return
+    st.metric("Recovered so far", format_rupees(recovered_total(claims)))
+    st.download_button("Download tracker CSV", export_claims_csv(claims), "dimensure-claim-tracker.csv", "text/csv",
+                       on_click="ignore", key="download_claim_tracker")
 
 
 def dispute_section(results: pd.DataFrame, findings: list[dict], audit_id: str, rates: RateCard) -> None:
@@ -873,6 +1128,8 @@ def dispute_section(results: pd.DataFrame, findings: list[dict], audit_id: str, 
                                    on_click="ignore", key="download_xlsx")
         else:
             st.caption("CSV and Excel exports appear when the audit has flagged findings.")
+    with st.container(key="claim_tracker"):
+        claim_tracker()
 
 
 def main() -> None:
@@ -892,28 +1149,39 @@ def main() -> None:
         logger.error("Bundled sample files could not be read")
         st.error("The sample files could not be read. Try uploading your own catalogue and billing files.")
         return
-    section("Confirm column mapping", "Review the suggestions and use the dropdowns to override any match.",
-            step="STEP 02")
     if len(uploads) != len(SCHEMAS):
+        section("Confirm column mapping", "Review the suggestions and use the dropdowns to override any match.",
+                step="STEP 02")
         st.html('<div class="empty-panel">Add both files to see suggested column matches.</div>')
         return
+    billing_suffix, billing_content = uploads["billing"]
+    is_extracted = billing_suffix in DOCUMENT_TYPES
+    extracted_billing = None
+    if is_extracted:
+        section("Review extracted billing data")
+        extracted_billing = review_billing_document(billing_content, billing_suffix, sha256(billing_content).hexdigest())
+        if extracted_billing is None:
+            return
+    section("Confirm column mapping", "Review the suggestions and use the dropdowns to override any match.",
+            step="STEP 02")
     frames = {}
     tokens = {}
     for kind, (suffix, content) in uploads.items():
         try:
-            frame = read_input(content, suffix)
+            frame = extracted_billing if kind == "billing" and extracted_billing is not None else read_input(content, suffix)
         except UploadError as error:
             logger.warning("Rejected %s upload (%d bytes): %s", kind, len(content), error)
             st.error(f"Could not read the {kind} file. {error}")
             return
         required = len(billing_mapping_fields(combined=True)) if kind == "billing" else len(SCHEMAS[kind])
         if len(frame.columns) < required:
-            st.error(f"The {kind} file has {len(frame.columns)} columns. The audit needs at least {required}. "
-                     f"Check for missing fields and use commas to separate CSV columns.")
+            advice = ("Check the source document or upload a complete CSV or Excel bill." if kind == "billing" and is_extracted
+                      else "Check for missing fields and use commas to separate CSV columns.")
+            st.error(f"The {kind} file has {len(frame.columns)} columns. The audit needs at least {required}. {advice}")
             return
         frames[kind] = frame
         tokens[kind] = f"{suffix}:{sha256(content).hexdigest()}"
-    batch = sha256(repr(tokens).encode()).hexdigest()[:16]
+    batch = sha256(repr((tokens, st.session_state.get("mapping_revision", 0))).encode()).hexdigest()[:16]
     assignments = confirm_mapping(frames, tokens, batch)
     if assignments is None:
         return
@@ -946,14 +1214,31 @@ def main() -> None:
         return
     section("Audit results", "All amounts use the illustrative rate assumptions shown in the sidebar.",
             step="STEP 03", anchor="results")
+    if is_extracted:
+        st.caption("Source: extracted from image/PDF, verified by user")
     metrics(summary)
     missing = sum(item["catalogue_missing"] for item in results["evidence"])
     if missing:
         st.warning(f"{missing:,} shipment rows have SKUs missing from the catalogue. Expected rates are unavailable for those rows.")
-    audit_charts(summary, aggregate["by_cause"])
-    shipment_findings(results, audit_id, aggregate["by_cause"], rates.volumetric_divisor)
-    packaging_advice(aggregate["by_cause"], results["date"])
-    findings = show_explanations(aggregate, audit_id)
+    audit_charts(summary, aggregate["by_cause"], results)
+    monthly_trend(results)
+    recommendations: dict[str, BoxRecommendation | None] = {}
+    if "OVERSIZED_BOX" in aggregate["by_cause"]:
+        try:
+            boxes = load_box_catalogue(ROOT / "config" / "boxes.yaml")
+            padding = st.sidebar.number_input(
+                "Box padding per side (cm)", min_value=0.0, value=boxes.padding_cm_per_side,
+                step=0.5, key="box_padding_cm", help="Clearance on each side of the product. Rotation is allowed.",
+            )
+            period = billing_period(results["date"])
+            recommendations = recommend_boxes(results, boxes, padding, rates, period.days if period else None)
+        except (OSError, ValueError, OverflowError):
+            logger.warning("Standard box recommendations could not be calculated.")
+            st.warning("Standard box recommendations are unavailable. Check the box configuration and padding.")
+    shipment_findings(results, audit_id, aggregate["by_cause"], rates.volumetric_divisor, recommendations)
+    packaging_advice(aggregate["by_cause"], recommendations)
+    savings_simulator(aggregate["by_cause"], results["date"])
+    findings = show_explanations(aggregate, audit_id, recommendations)
     dispute_section(results, findings, audit_id, rates)
 
 

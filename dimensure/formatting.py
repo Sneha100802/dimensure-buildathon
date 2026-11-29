@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Iterable
+from decimal import Decimal
 
 
 DUPLICATE_CHARGE_NOTE = "Duplicate charge. This AWB was already billed once."
@@ -22,7 +23,7 @@ def describe_divisor(lower: float, upper: float | None, configured: float) -> st
             f"to just under {display(upper)}. {audit_rate}")
 
 
-def format_rupees(value: float) -> str:
+def format_rupees(value: float | Decimal) -> str:
     """Format a rupee value with paise and Indian digit grouping."""
     whole, paise = f"{abs(value):.2f}".split(".")
     grouped = re.sub(r"(?<=\d)(?=(?:\d{2})*\d{3}$)", ",", whole)

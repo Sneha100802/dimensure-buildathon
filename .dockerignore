@@ -8,6 +8,7 @@
 !config/
 !config/rate_card.yaml
 !config/couriers.yaml
+!config/boxes.yaml
 !data/
 !data/catalogue.csv
 !data/billing_alt_format.csv

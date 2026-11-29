@@ -194,6 +194,30 @@ def summarise(results: pd.DataFrame) -> AuditSummary:
     }
 
 
+def monthly_loss_totals(results: pd.DataFrame) -> pd.DataFrame:
+    """Sum losses by billing month and bucket, including months with zero loss."""
+    month = results["date"].dt.to_period("M")
+    amounts = pd.DataFrame({
+        "recoverable_rs": results["loss_rs"].where(results["bucket"].eq("RECOVERABLE"), 0),
+        "preventable_rs": results["loss_rs"].where(results["bucket"].eq("PREVENTABLE"), 0),
+    })
+    totals = amounts.groupby(month.rename("month")).sum()
+    totals["total_loss_rs"] = totals.sum(axis=1)
+    return totals.round(2).reset_index()
+
+
+def sku_main_causes(results: pd.DataFrame, skus: list[str]) -> dict[str, tuple[str, int]]:
+    """Return each SKU's largest loss cause and its count of other flagged causes."""
+    flagged = results.loc[results["bucket"].ne("NONE") & results["sku"].isin(skus)]
+    losses = flagged.groupby(["sku", "category"], as_index=False)["loss_rs"].sum()
+    losses["loss_rs"] = losses["loss_rs"].round(2)
+    losses = losses.sort_values(["loss_rs", "category"], ascending=[False, True])
+    return {
+        sku: (group["category"].iat[0], len(group) - 1)
+        for sku, group in losses.groupby("sku", sort=False)
+    }
+
+
 def _package_findings(shipments: pd.DataFrame, *, catalogue_wrong: bool) -> list[SkuFinding]:
     """Summarise flagged parcels per SKU and preserve the source dimension order."""
     grouped = shipments.groupby("sku", sort=True)

@@ -64,21 +64,23 @@ def slab_counts(
 
 
 def generate_billing(
-    catalogue: pd.DataFrame, rates: RateCard, rng: Random
+    catalogue: pd.DataFrame, rates: RateCard, rng: Random, *, month: str = "2026-10",
+    id_offset: int = 0, divisor_errors: int = 20, rounding_errors: int = 10, duplicate_count: int = DUPLICATES,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Create 500 billing rows and ground truth keyed by one-based data row."""
-    shipment_count = BILLING_ROWS - DUPLICATES
+    """Create one month of billing with configurable error counts and ID ranges."""
+    shipment_count = BILLING_ROWS - duplicate_count
     skus = catalogue["sku"].tolist()
     repeats, remainder = divmod(shipment_count, len(skus))
     shipment_skus = skus * repeats + rng.sample(skus, remainder)
     rng.shuffle(shipment_skus)
 
-    month = pd.Period("2026-10", freq="M")
-    days = pd.date_range(month.start_time, periods=month.days_in_month)
+    period = pd.Period(month, freq="M")
+    days = pd.date_range(period.start_time, periods=period.days_in_month)
+    ids = range(id_offset + 1, id_offset + shipment_count + 1)
     billing = pd.DataFrame(
         {
-            "awb": [f"AWB{number:09d}" for number in range(1, shipment_count + 1)],
-            "order_id": [f"ORD-{number:05d}" for number in range(1, shipment_count + 1)],
+            "awb": [f"AWB{number:09d}" for number in ids],
+            "order_id": [f"ORD-{number:05d}" for number in ids],
             "sku": shipment_skus,
             "date": days.take(np.arange(shipment_count) * len(days) // shipment_count),
         }
@@ -111,9 +113,9 @@ def generate_billing(
     wrong = slab_counts(carrier_dimensions, actual_kg, WRONG_DIVISOR, rates.slab_kg)
     charged = correct.copy()
     ordinary = billing["true_cause"].eq("")
-    divisor_rows = rng.sample(billing.index[ordinary & wrong.gt(correct)].tolist(), 20)
+    divisor_rows = rng.sample(billing.index[ordinary & wrong.gt(correct)].tolist(), divisor_errors)
     remaining = billing.index[ordinary].difference(divisor_rows).tolist()
-    rounding_rows = rng.sample(remaining, 10)
+    rounding_rows = rng.sample(remaining, rounding_errors)
     remaining = sorted(set(remaining) - set(rounding_rows))
 
     charged.loc[divisor_rows] = wrong.loc[divisor_rows]
@@ -130,7 +132,7 @@ def generate_billing(
         billing["charged_amount"] - (expected * rates.rate_per_slab).round(2)
     ).round(2)
 
-    duplicates = billing.loc[rng.sample(remaining, DUPLICATES)].copy()
+    duplicates = billing.loc[rng.sample(remaining, duplicate_count)].copy()
     duplicates["true_cause"] = "DUPLICATE"
     duplicates["true_loss_rs"] = duplicates["charged_amount"]
     billing = pd.concat([billing, duplicates]).sort_values("date", kind="stable").reset_index(drop=True)
