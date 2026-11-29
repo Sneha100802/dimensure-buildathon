@@ -20,7 +20,7 @@ from dimensure.classify import (
     summarise,
     summarise_findings,
 )
-from dimensure.config import RateCard, load_rate_card
+from dimensure.config import RateCard, load_courier_presets, load_rate_card
 from dimensure.dispute import (
     SellerDetails,
     export_findings_csv,
@@ -31,7 +31,16 @@ from dimensure.dispute import (
 from dimensure.engine import CARRIER_DIMENSIONS, DECLARED_DIMENSIONS
 from dimensure.formatting import describe_divisor, format_dimensions, format_rupees, format_weight
 from dimensure.inputs import MAX_ROWS, MAX_UPLOAD_MB, UploadError, read_upload
-from dimensure.schema import STANDARD_BILLING_SCHEMA, STANDARD_CATALOGUE_SCHEMA, validate_dataframe
+from dimensure.schema import (
+    COMBINED_DIMENSIONS,
+    STANDARD_BILLING_SCHEMA,
+    STANDARD_CATALOGUE_SCHEMA,
+    billing_mapping_fields,
+    expand_billing_dimensions,
+    split_weight_units,
+    suggest_combined_dimensions,
+    validate_dataframe,
+)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -214,26 +223,38 @@ def clean_input(
 ) -> tuple[list[str], pd.DataFrame]:
     """Normalize known unit and currency markers before standard schema validation."""
     schema = SCHEMAS[kind]
-    missing = [field for field, spec in schema.items() if spec.required and mapping.get(field) not in frame]
+    combined = kind == "billing" and COMBINED_DIMENSIONS in mapping
+    fields = billing_mapping_fields(combined) if kind == "billing" else tuple(schema)
+    missing = [field for field in fields if mapping.get(field) not in frame]
     if missing:
         return [f"Missing required column: {field}." for field in missing], pd.DataFrame(index=frame.index)
-    selected = {field: column for field, column in mapping.items() if field in schema and column in frame}
+    selected = {field: mapping[field] for field in fields}
     if len(set(selected.values())) != len(selected):
         return ["Map each required field to a different source column."], pd.DataFrame(index=frame.index)
     data = frame[list(selected.values())].rename(columns={value: field for field, value in selected.items()})
+    if combined:
+        errors, dimensions = expand_billing_dimensions(data.pop(COMBINED_DIMENSIONS))
+        if errors:
+            return errors, pd.DataFrame(index=frame.index)
+        data = pd.concat([data, dimensions], axis=1)
     rules = {
         "_cm": r"(?i)\s*cm$",
-        "_kg": r"(?i)\s*kg$",
         "charged_amount": r"(?i)^(?:rs\.?|inr|₹)\s*",
     }
     grouped_number = r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3})(?:\.\d+)?"
+    gram_weights = {}
     for field, spec in schema.items():
         if spec.dtype == "number" and field in data:
             values = data[field].astype("string").str.strip()
-            pattern = rules["charged_amount"] if field == "charged_amount" else rules[field[-3:]]
-            values = values.str.replace(pattern, "", regex=True).str.strip()
+            if field.endswith("_kg"):
+                values, gram_weights[field] = split_weight_units(values, selected[field])
+            else:
+                pattern = rules["charged_amount"] if field == "charged_amount" else rules[field[-3:]]
+                values = values.str.replace(pattern, "", regex=True).str.strip()
             data[field] = values.mask(values.str.fullmatch(grouped_number).fillna(False), values.str.replace(",", ""))
     problems, cleaned = validate_dataframe(data, schema)
+    for field, grams in gram_weights.items():
+        cleaned[field] = cleaned[field].where(~grams, cleaned[field] / 1000)
     if kind == "catalogue" and "sku" in cleaned:
         duplicate = cleaned["sku"].notna() & cleaned["sku"].duplicated(keep=False)
         if duplicate.any():
@@ -278,31 +299,41 @@ def panel_heading(title: str, description: str = "") -> None:
             f'<p class="panel-copy">{escape(description)}</p></div>')
 
 
-def sidebar_rates(defaults: RateCard) -> RateCard:
+def apply_courier_preset(choices: dict[str, RateCard]) -> None:
+    """Copy the selected preset into the editable rate inputs before rendering them."""
+    rates = choices[st.session_state.courier_preset]
+    st.session_state.update(
+        rate_divisor=rates.volumetric_divisor, rate_slab=rates.slab_kg, rate_amount=rates.rate_per_slab,
+    )
+
+
+def sidebar_rates(defaults: RateCard, presets: dict[str, RateCard]) -> RateCard:
     """Expose the illustrative rate-card assumptions for this audit."""
     with st.sidebar:
         st.html('<div class="sidebar-brand"><span class="brand-icon" aria-hidden="true">◇</span>DimenSure</div>'
                 '<div class="sidebar-section"><div class="panel-head">Rate card</div>'
                 '<p class="panel-copy">Applied to this audit</p></div>')
-        divisor = st.number_input("Volumetric divisor", min_value=0.0, value=defaults.volumetric_divisor,
-                                  step=100.0, format="%g", key="rate_divisor")
-        slab = st.number_input("Slab size (kg)", min_value=0.0, value=defaults.slab_kg,
-                                step=0.05, format="%g", key="rate_slab")
-        rate = st.number_input("Rate per slab (Rs.)", min_value=0.0, value=defaults.rate_per_slab,
-                                step=1.0, format="%g", key="rate_amount")
+        choices = {"Default audit rates": defaults, **presets}
+        st.session_state.setdefault("rate_divisor", defaults.volumetric_divisor)
+        st.session_state.setdefault("rate_slab", defaults.slab_kg)
+        st.session_state.setdefault("rate_amount", defaults.rate_per_slab)
+        st.selectbox("Courier preset", choices, key="courier_preset", on_change=apply_courier_preset, args=(choices,))
+        divisor = st.number_input("Volumetric divisor", min_value=0.0, step=100.0, format="%g", key="rate_divisor")
+        slab = st.number_input("Slab size (kg)", min_value=0.0, step=0.05, format="%g", key="rate_slab")
+        rate = st.number_input("Rate per slab (Rs.)", min_value=0.0, step=1.0, format="%g", key="rate_amount")
         st.html("<div class='sidebar-note'>Illustrative assumptions, not any carrier's actual terms.</div>")
     return RateCard(divisor, slab, rate, defaults.currency)
 
 
-def activate_sample() -> None:
+def activate_sample(billing_filename: str) -> None:
     """Switch to the complete synthetic pair and reset any previous uploads."""
-    st.session_state.sample_active = True
+    st.session_state.sample_billing_filename = billing_filename
     st.session_state.upload_version = st.session_state.get("upload_version", 0) + 1
 
 
 def activate_uploads() -> None:
     """Keep user uploads separate from the sample files."""
-    st.session_state.sample_active = False
+    st.session_state.sample_billing_filename = None
 
 
 def receive_files() -> dict[str, tuple[str, bytes]]:
@@ -320,15 +351,19 @@ def receive_files() -> dict[str, tuple[str, bytes]]:
             and see which charges you can reclaim or prevent.</p>
         </div>
         """)
-        st.button("Load sample data", type="primary", on_click=activate_sample, key="load_sample")
+        with st.container(horizontal=True):
+            st.button("Load sample data", type="primary", on_click=activate_sample,
+                      args=("billing_alt_format.csv",), key="load_sample")
+            st.button("Load second sample", on_click=activate_sample,
+                      args=("billing_alt_format_2.csv",), key="load_second_sample")
     section("Upload your files", "Upload both files, or use the included sample audit.",
             step="STEP 01", anchor="upload")
     st.caption(f"UTF-8 comma-separated CSV or XLSX · Up to {MAX_UPLOAD_MB} MB and {MAX_ROWS:,} rows per file")
-    active_sample = st.session_state.get("sample_active", False)
+    sample_billing = st.session_state.get("sample_billing_filename")
     uploads = {}
     panels = (
         ("catalogue", "Product catalogue", "SKUs, product dimensions and actual weights.", "C", "catalogue.csv"),
-        ("billing", "Courier billing", "AWBs, carrier measurements and billed charges.", "B", "billing_alt_format.csv"),
+        ("billing", "Courier billing", "AWBs, carrier measurements and billed charges.", "B", sample_billing),
     )
     for column, (kind, title, description, letter, filename) in zip(st.columns(2), panels, strict=True):
         with column, st.container(key=f"upload_{kind}"):
@@ -340,7 +375,7 @@ def receive_files() -> dict[str, tuple[str, bytes]]:
                 title, type=["csv", "xlsx"], label_visibility="collapsed",
                 key=f"file_{kind}_{st.session_state.get('upload_version', 0)}", on_change=activate_uploads,
             )
-            if active_sample:
+            if sample_billing and filename is not None:
                 st.caption(f"Sample loaded · {filename}")
                 path = ROOT / "data" / filename
                 uploads[kind] = (path.suffix, path.read_bytes())
@@ -350,7 +385,7 @@ def receive_files() -> dict[str, tuple[str, bytes]]:
 
 
 def mapping_proposals(
-    frames: dict[str, pd.DataFrame], tokens: dict[str, str]
+    frames: dict[str, pd.DataFrame], tokens: dict[str, str], combined: bool,
 ) -> dict[str, dict]:
     """Suggest mappings once per source file in the current session."""
     saved = st.session_state.get("proposals", {})
@@ -362,9 +397,10 @@ def mapping_proposals(
                     refreshed[kind] = saved[kind]
                     continue
                 try:
-                    proposal = map_columns(frame.head(3), kind)
+                    proposal = map_columns(frame.head(3), kind, combined_dimensions=combined)
                 except ColumnMappingError:
-                    exact = {field: field for field in SCHEMAS[kind] if field in frame.columns}
+                    fields = billing_mapping_fields(combined) if kind == "billing" else tuple(SCHEMAS[kind])
+                    exact = {field: field for field in fields if field in frame.columns}
                     proposal = {
                         "mapping": exact, "confidence": dict.fromkeys(exact, 1.0),
                         "source": "offline", "needs_review": True,
@@ -375,17 +411,20 @@ def mapping_proposals(
     return {kind: saved[kind][1] for kind in frames}
 
 
-def mapping_editor(kind: str, frame: pd.DataFrame, proposal: dict, batch: str) -> pd.DataFrame:
+def mapping_editor(
+    kind: str, frame: pd.DataFrame, proposal: dict, batch: str, combined: bool,
+) -> pd.DataFrame:
     """Show proposed mappings with read-only confidence badges and editable source columns."""
     st.html(f'<div class="panel-head">{kind.title()} {source_badge(proposal["source"])}</div>')
     if proposal.get("needs_review"):
         st.caption("Some headers could not be matched. Choose the source columns below.")
+    fields = billing_mapping_fields(combined) if kind == "billing" else tuple(SCHEMAS[kind])
     table = pd.DataFrame({
-        "Field": list(SCHEMAS[kind]),
-        "Source column": [proposal["mapping"].get(field) for field in SCHEMAS[kind]],
+        "Field": list(fields),
+        "Source column": pd.Series([proposal["mapping"].get(field) for field in fields], dtype="string"),
         "Suggested confidence": [
             [f"{proposal['confidence'][field]:.0%}"] if field in proposal["confidence"] else ["Review"]
-            for field in SCHEMAS[kind]
+            for field in fields
         ],
     })
     confidence_labels = sorted({row[0] for row in table["Suggested confidence"]})
@@ -395,6 +434,7 @@ def mapping_editor(kind: str, frame: pd.DataFrame, proposal: dict, batch: str) -
     ]
     return st.data_editor(
         table, key=f"mapping_{kind}_{batch}", hide_index=True, row_height=31,
+        alt=f"Column mapping for {kind}",
         disabled=["Field", "Suggested confidence"],
         column_config={
             "Field": st.column_config.TextColumn("Standard field", width="medium"),
@@ -410,7 +450,16 @@ def mapping_editor(kind: str, frame: pd.DataFrame, proposal: dict, batch: str) -
 
 def confirm_mapping(frames: dict[str, pd.DataFrame], tokens: dict[str, str], batch: str) -> dict[str, dict] | None:
     """Validate edited mappings and retain only a confirmed mapping for this file pair."""
-    proposals = mapping_proposals(frames, tokens)
+    layouts = ("Separate length, width and height columns", "Combined L × W × H column")
+    layout = st.selectbox("Billing box dimensions", layouts,
+                          index=int(suggest_combined_dimensions(frames["billing"].columns.tolist())),
+                          key=f"billing_layout_{batch}")
+    combined = layout == layouts[1]
+    if combined:
+        st.caption("Map the combined column in length × width × height order, in centimetres.")
+    st.caption("Weight units come from each value or the column header. Unlabelled weights are in kg.")
+    batch = f"{batch}_{int(combined)}"
+    proposals = mapping_proposals(frames, {**tokens, "billing": f"{tokens['billing']}:{combined}"}, combined)
     if any(item["source"] == "offline" for item in proposals.values()):
         st.caption("Offline matching is available. Review the suggested columns before continuing.")
     if any(item["source"] == "gemini" for item in proposals.values()):
@@ -419,7 +468,7 @@ def confirm_mapping(frames: dict[str, pd.DataFrame], tokens: dict[str, str], bat
         tables = {}
         for column, kind in zip(st.columns(2), frames, strict=True):
             with column:
-                tables[kind] = mapping_editor(kind, frames[kind], proposals[kind], batch)
+                tables[kind] = mapping_editor(kind, frames[kind], proposals[kind], batch, combined)
         submitted = st.form_submit_button("Confirm mapping and audit", type="primary")
     if submitted:
         errors = []
@@ -831,10 +880,11 @@ def main() -> None:
     st.set_page_config(page_title="DimenSure", page_icon="◇", layout="wide", initial_sidebar_state="auto")
     st.html(STYLES)
     try:
-        rates = sidebar_rates(load_rate_card(ROOT / "config" / "rate_card.yaml"))
+        rates = sidebar_rates(load_rate_card(ROOT / "config" / "rate_card.yaml"),
+                              load_courier_presets(ROOT / "config" / "couriers.yaml"))
     except (OSError, ValueError) as error:
         logger.error("Illustrative rate configuration could not be loaded (%s)", type(error).__name__)
-        st.error("The rate assumptions could not be loaded. Check config/rate_card.yaml and restart the app.")
+        st.error("Check config/rate_card.yaml and config/couriers.yaml, then restart the app.")
         return
     try:
         uploads = receive_files()
@@ -856,7 +906,7 @@ def main() -> None:
             logger.warning("Rejected %s upload (%d bytes): %s", kind, len(content), error)
             st.error(f"Could not read the {kind} file. {error}")
             return
-        required = sum(field.required for field in SCHEMAS[kind].values())
+        required = len(billing_mapping_fields(combined=True)) if kind == "billing" else len(SCHEMAS[kind])
         if len(frame.columns) < required:
             st.error(f"The {kind} file has {len(frame.columns)} columns. The audit needs at least {required}. "
                      f"Check for missing fields and use commas to separate CSV columns.")

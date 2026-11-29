@@ -1,0 +1,14 @@
+# Illustrative examples only. These values are not real courier terms.
+couriers:
+  - name: Sample courier
+    volumetric_divisor: 5000
+    slab_kg: 0.5
+    rate_per_slab: 40
+  - name: Compact parcel example
+    volumetric_divisor: 4500
+    slab_kg: 0.25
+    rate_per_slab: 24
+  - name: Large parcel example
+    volumetric_divisor: 6000
+    slab_kg: 1
+    rate_per_slab: 70

@@ -172,8 +172,22 @@ def alternate_format(billing: pd.DataFrame) -> pd.DataFrame:
     return alternate
 
 
+def second_alternate_format(billing: pd.DataFrame) -> pd.DataFrame:
+    """Express the same rows with grams and a single length × width × height field."""
+    return pd.DataFrame({
+        "Consignment No": billing["awb"],
+        "Dispatch Date": billing["date"].dt.strftime("%Y-%m-%d"),
+        "Product Code": billing["sku"],
+        "Shipping Fee": billing["charged_amount"],
+        "LxWxH": billing["carrier_length_cm"].astype(str) + "x"
+        + billing["carrier_width_cm"].astype(str) + "x" + billing["carrier_height_cm"].astype(str),
+        "Billed Weight (g)": billing["charged_weight_kg"].mul(1000).round().astype(int),
+        "Order Number": billing["order_id"],
+    })
+
+
 def main() -> None:
-    """Write the four fixture files and print a summary of the planted errors."""
+    """Write the fixture files and print a summary of the planted errors."""
     rates = load_rate_card(ROOT / "config" / "rate_card.yaml")
     catalogue = pd.DataFrame(PRODUCTS, columns=list(STANDARD_CATALOGUE_SCHEMA))
     billing, planted = generate_billing(catalogue, rates, Random(SEED))
@@ -183,6 +197,7 @@ def main() -> None:
     billing.to_csv(output / "billing.csv", index=False)
     planted.to_csv(output / "ground_truth.csv", index=False)
     alternate_format(billing).to_csv(output / "billing_alt_format.csv", index=False)
+    second_alternate_format(billing).to_csv(output / "billing_alt_format_2.csv", index=False)
 
     print(f"Generated {len(catalogue)} SKUs and {len(billing)} billing rows.")
     for (cause, sub_cause), group in planted.groupby(["true_cause", "sub_cause"], sort=True):

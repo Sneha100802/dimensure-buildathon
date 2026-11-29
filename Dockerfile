@@ -14,8 +14,8 @@ RUN pip install --no-cache-dir -r requirements.txt \
 COPY app.py ./
 COPY .streamlit/config.toml .streamlit/config.toml
 COPY dimensure/ dimensure/
-COPY config/rate_card.yaml config/rate_card.yaml
-COPY data/catalogue.csv data/billing_alt_format.csv data/
+COPY config/rate_card.yaml config/couriers.yaml config/
+COPY data/catalogue.csv data/billing_alt_format.csv data/billing_alt_format_2.csv data/
 
 USER 10001
 EXPOSE 8501

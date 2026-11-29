@@ -7,7 +7,9 @@
 !dimensure/*.py
 !config/
 !config/rate_card.yaml
+!config/couriers.yaml
 !data/
 !data/catalogue.csv
 !data/billing_alt_format.csv
+!data/billing_alt_format_2.csv
 **/__pycache__/

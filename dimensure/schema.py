@@ -1,6 +1,7 @@
 """Standard input columns and validation for catalogue and billing data."""
 
 from dataclasses import dataclass
+import re
 from typing import Literal, Mapping
 
 import pandas as pd
@@ -35,6 +36,46 @@ STANDARD_BILLING_SCHEMA = {
     "carrier_width_cm": Field("number"),
     "carrier_height_cm": Field("number"),
 }
+
+COMBINED_DIMENSIONS = "carrier_dimensions_cm"
+COMBINED_DIMENSIONS_ALIASES = ("LxWxH", "LxWxH cm", "Box Dimensions", "Box Dimensions (cm)", "Dimensions (cm)")
+_AXES = ("carrier_length_cm", "carrier_width_cm", "carrier_height_cm")
+
+
+def billing_mapping_fields(combined: bool) -> tuple[str, ...]:
+    """Expose one input field for packed dimensions while keeping the audit schema unchanged."""
+    if not combined:
+        return tuple(STANDARD_BILLING_SCHEMA)
+    return tuple(field for field in STANDARD_BILLING_SCHEMA if field not in _AXES) + (COMBINED_DIMENSIONS,)
+
+
+def suggest_combined_dimensions(columns: list[str]) -> bool:
+    """Recognise common combined-dimension headers before building the mapping form."""
+    def key(header: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", header.casefold().replace("×", "x"))
+
+    choices = {key(alias) for alias in (COMBINED_DIMENSIONS, *COMBINED_DIMENSIONS_ALIASES)}
+    return any(key(column) in choices for column in columns)
+
+
+def expand_billing_dimensions(values: pd.Series) -> tuple[list[str], pd.DataFrame]:
+    """Split length, width and height in centimetres and flag malformed source rows."""
+    number = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?"
+    pattern = r"(?i)^\s*" + r"\s*[x×]\s*".join(rf"({number})(?:\s*cm)?" for _ in _AXES) + r"\s*$"
+    dimensions = values.astype("string").str.extract(pattern)
+    dimensions.columns = list(_AXES)
+    invalid = dimensions.isna().any(axis=1)
+    problems = [f"Use length × width × height in cm at index {_affected_rows(values.index, invalid)}."] if invalid.any() else []
+    return problems, dimensions
+
+
+def split_weight_units(values: pd.Series, header: str) -> tuple[pd.Series, pd.Series]:
+    """Remove unit suffixes and identify values that need conversion from grams."""
+    units = r"kg|kilograms?|g|grams?"
+    suffix = values.str.extract(rf"(?i)({units})$", expand=False).str.lower()
+    header_in_grams = re.search(r"(?i)(?:^|[^a-z0-9])(?:g|grams?)(?:[^a-z0-9]*)$", header) is not None
+    grams = suffix.isin(["g", "gram", "grams"]) | (suffix.isna() & header_in_grams)
+    return values.str.replace(rf"(?i)\s*(?:{units})$", "", regex=True).str.strip(), grams
 
 
 def _affected_rows(index: pd.Index, mask: pd.Series) -> str:

@@ -15,7 +15,7 @@ Online sellers can lose money when couriers repeat charges, bill the wrong weigh
 |---|---|
 | `app.py`, `.streamlit/config.toml` | Streamlit workflow, session-scoped caches, dashboard and exports |
 | `dimensure/inputs.py`, `dimensure/schema.py` | Bounded CSV/XLSX parsing, data validation and source row numbers |
-| `config/rate_card.yaml`, `dimensure/config.py` | Illustrative rate assumptions and validation |
+| `config/rate_card.yaml`, `config/couriers.yaml`, `dimensure/config.py` | Illustrative rate assumptions, courier presets, and validation |
 | `dimensure/engine.py`, `dimensure/classify.py` | Deterministic weight, cost, loss, and evidence calculations using NumPy and pandas |
 | `dimensure/ai.py` | Optional Gemini mapping and drafting, local JSON validation, and offline fallbacks |
 | `dimensure/dispute.py` | Editable claim PDFs and CSV/XLSX exports |
@@ -61,7 +61,9 @@ The suite runs offline and covers input validation, audit calculations, exports,
 
 ## Sample-data guide
 
-Choose **Load sample data**, then **Confirm mapping and audit**. The app pairs `data/catalogue.csv` with `data/billing_alt_format.csv` to exercise alternate headers and formats for dates, weights and prices. The standard export is `data/billing.csv`. The sample contains 25 SKUs and 500 billing rows including duplicates.
+Choose **Load sample data** or **Load second sample**, then **Confirm mapping and audit**. Both pair `data/catalogue.csv` with the same 500 billing rows for 25 SKUs, including duplicates. The first billing sample varies header names and formats for dates, weights and prices. The second uses grams and a single `LxWxH` column in centimetres. The standard export is `data/billing.csv`.
+
+Use **Courier preset** to fill the rate card from an illustrative example, then edit any field. Select **Default audit rates** to reproduce the sample totals. Loading a sample leaves your active rate assumptions in place.
 
 Using the shipped assumptions, the audit flags 115 rows and estimates Rs. 7,560.00 in losses, split into Rs. 1,880.00 recoverable and Rs. 5,680.00 preventable. `data/ground_truth.csv` identifies planted errors by billing row so repeated AWBs remain distinguishable. Regenerate the fixtures with `python scripts/make_data.py`.
 
